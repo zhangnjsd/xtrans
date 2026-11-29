@@ -1,0 +1,173 @@
+namespace xtrans {
+    [Throws=MobileError]
+    bytes encode_clip_frame(ClipSnapshot clip, u32 req);
+    [Throws=MobileError]
+    bytes decode_clip_frame(bytes frame);
+    [Throws=MobileError]
+    sequence<bytes> fragment_ble_frame(bytes frame, u16 att_mtu);
+};
+
+[Error]
+interface MobileError {
+    InvalidInput(string message);
+    Protocol(string message);
+    Io(string message);
+    Storage(string message);
+    NotRunning();
+    Busy();
+};
+
+dictionary ClipSnapshot {
+    required     bytes content;
+    required     string mime;
+    required     u64 timestamp_ms;
+};
+
+dictionary PeerAddr {
+    required     string device_id;
+    required     string name;
+    required     string host;
+    required     u16 port;
+    required     u32 capabilities;
+};
+
+dictionary MobileConfig {
+    required     string data_dir;
+    required     string device_name;
+    required     u16 lan_port;
+    required     boolean clipboard_enabled;
+    required     boolean auto_receive;
+};
+
+enum ConnectionState {
+    "Stopped",
+    "Starting",
+    "Running",
+    "Failed",
+};
+
+enum TransferDirection {
+    "Sending",
+    "Receiving",
+};
+
+enum TransferStatus {
+    "Waiting",
+    "Active",
+    "Completed",
+    "Failed",
+    "Cancelled",
+};
+
+[Enum]
+interface MobileEvent {
+    StateChanged(ConnectionState state, string? detail);
+    PeerDiscovered(PeerAddr peer);
+    PeerConnected(string device_id, string name);
+    PairingRequired(string peer_id, string sas);
+    ClipboardReceived(ClipSnapshot clip, string preview);
+    FileOfferReceived(IncomingFile offer);
+    TransferProgress(u64 transfer_id, string name, u64 bytes_done, u64 total_bytes, u32 rate_kib_s, TransferDirection direction, TransferStatus status);
+    Error(string message);
+};
+
+dictionary FileOffer {
+    required     string path;
+    required     string name;
+    required     u64 size;
+    required     string mime;
+    required     u64 modified_ms;
+};
+
+dictionary FileChunk {
+    required     u64 transfer_id;
+    required     u32 index;
+    required     bytes data;
+};
+
+dictionary IncomingFile {
+    required     u64 transfer_id;
+    required     string peer_id;
+    required     string name;
+    required     u64 size;
+    required     string? mime;
+    required     u32 chunk_size;
+    required     u32 chunk_count;
+};
+
+callback interface PlatformFileStore {
+    [Throws=MobileError]
+    bytes read_chunk(string path, u64 offset, u32 length);
+    [Throws=MobileError]
+    void begin(IncomingFile offer);
+    [Throws=MobileError]
+    void write_chunk(u64 transfer_id, u32 index, bytes data);
+    [Throws=MobileError]
+    void finish(u64 transfer_id, boolean success);
+};
+
+callback interface MobileEventListener {
+    void on_event(MobileEvent event);
+};
+
+callback interface PlatformClipboard {
+    [Throws=MobileError]
+    ClipSnapshot? read();
+    [Throws=MobileError]
+    void write(ClipSnapshot clip);
+};
+
+callback interface PlatformNsd {
+    [Throws=MobileError]
+    void advertise(u16 port, record<string, string> txt);
+    void browse();
+    void stop();
+};
+
+callback interface PlatformGattServer {
+    [Throws=MobileError]
+    void start(bytes info_cbor);
+    [Throws=MobileError]
+    void send(string peer_id, bytes frame);
+    [Throws=MobileError]
+    void notify_credit(string peer_id, u16 credits);
+    void stop();
+};
+
+callback interface PlatformWifiP2p {
+    [Throws=MobileError]
+    void start();
+    void stop();
+};
+
+interface MobileEngine {
+    [Throws=MobileError]
+    constructor(MobileConfig config, MobileEventListener listener, PlatformClipboard clipboard, PlatformNsd nsd, PlatformGattServer gatt, PlatformWifiP2p p2p, PlatformFileStore files);
+    string device_id();
+    [Throws=MobileError]
+    void start();
+    [Throws=MobileError]
+    void stop();
+    [Throws=MobileError]
+    void set_clipboard_enabled(boolean enabled);
+    [Throws=MobileError]
+    void set_auto_receive(boolean enabled);
+    [Throws=MobileError]
+    void poll_clipboard();
+    [Throws=MobileError]
+    void discovered(PeerAddr peer);
+    [Throws=MobileError]
+    void peer_connected(string peer_id, string name);
+    [Throws=MobileError]
+    void receive_frame(string peer_id, bytes frame);
+    [Throws=MobileError]
+    void confirm_pairing(string peer_id, boolean accepted);
+    [Throws=MobileError]
+    void send_clipboard(string peer_id, ClipSnapshot clip);
+    [Throws=MobileError]
+    u64 send_file(string peer_id, FileOffer offer);
+    [Throws=MobileError]
+    void accept_file(u64 transfer_id, boolean accepted);
+    [Throws=MobileError]
+    bytes file_chunk(u64 transfer_id, u32 index);
+};

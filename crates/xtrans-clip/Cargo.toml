@@ -1,0 +1,12 @@
+[package]
+name = "xtrans-clip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arboard.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+sha2 = "0.11.0"
+thiserror.workspace = true
+tracing.workspace = true

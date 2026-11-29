@@ -1,0 +1,617 @@
+use crate::bitmap::ChunkBitmap;
+use crate::error::EngineError;
+use blake3::Hasher;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use xtrans_proto::msg::{
+    ByteString, DeviceId, TransferAccept, TransferData, TransferEnd, TransferOffer,
+};
+
+pub const CHUNK_SIZE: u32 = 16_384;
+pub const WINDOW_SIZE: usize = 4;
+const MAX_INLINE_CHUNKS: u32 = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferPlan {
+    pub size: u64,
+    pub chunk_count: u32,
+    pub sha256: [u8; 32],
+    pub blake3: [u8; 32],
+    pub chunk_hashes: Vec<[u8; 32]>,
+}
+
+impl TransferPlan {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, EngineError> {
+        let chunk_count = chunk_count(bytes.len() as u64)?;
+        let mut chunks = Vec::with_capacity(chunk_count as usize);
+        for chunk in bytes.chunks(CHUNK_SIZE as usize) {
+            chunks.push(*blake3::hash(chunk).as_bytes());
+        }
+        Ok(Self {
+            size: bytes.len() as u64,
+            chunk_count,
+            sha256: Sha256::digest(bytes).into(),
+            blake3: *blake3::hash(bytes).as_bytes(),
+            chunk_hashes: chunks,
+        })
+    }
+
+    pub fn from_file(file: &mut File) -> Result<Self, EngineError> {
+        file.seek(SeekFrom::Start(0))?;
+        let mut sha256 = Sha256::new();
+        let mut blake3 = Hasher::new();
+        let mut chunk_hashes = Vec::new();
+        let mut size = 0_u64;
+        let mut buffer = vec![0; CHUNK_SIZE as usize];
+        loop {
+            let read = read_chunk(file, &mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            let chunk = &buffer[..read];
+            sha256.update(chunk);
+            blake3.update(chunk);
+            chunk_hashes.push(*blake3::hash(chunk).as_bytes());
+            size += read as u64;
+        }
+        Ok(Self {
+            size,
+            chunk_count: chunk_count(size)?,
+            sha256: sha256.finalize().into(),
+            blake3: blake3.finalize().into(),
+            chunk_hashes,
+        })
+    }
+
+    pub fn offer(
+        &self,
+        tid: u64,
+        name: String,
+        kind: u8,
+        mime: Option<String>,
+        req: u32,
+    ) -> Result<TransferOffer, EngineError> {
+        let chunk_hashes = (self.chunk_count <= MAX_INLINE_CHUNKS)
+            .then(|| ByteString(self.chunk_hashes.iter().flatten().copied().collect()));
+        let offer = TransferOffer {
+            tid,
+            name,
+            size: self.size,
+            kind,
+            sha256: self.sha256,
+            chunk_size: CHUNK_SIZE,
+            chunk_count: self.chunk_count,
+            mime,
+            chunk_hashes,
+            req,
+            item_id: None,
+            mtime: None,
+        };
+        FileOffer::new(offer.clone())?;
+        Ok(offer)
+    }
+}
+
+#[derive(Debug)]
+pub struct Chunker {
+    file: File,
+    plan: TransferPlan,
+}
+
+impl Chunker {
+    pub fn new(file: File) -> Result<Self, EngineError> {
+        let mut file = file;
+        let plan = TransferPlan::from_file(&mut file)?;
+        Ok(Self { file, plan })
+    }
+
+    pub fn plan(&self) -> &TransferPlan {
+        &self.plan
+    }
+
+    pub fn chunk(&mut self, index: u32) -> Result<TransferData, EngineError> {
+        self.file
+            .seek(SeekFrom::Start(index as u64 * CHUNK_SIZE as u64))?;
+        let mut data = vec![0; CHUNK_SIZE as usize];
+        let read = read_chunk(&mut self.file, &mut data)?;
+        data.truncate(read);
+        let expected = chunk_len(self.plan.size, index)?;
+        if data.len() != expected {
+            return Err(EngineError::InvalidTransfer("source file changed".into()));
+        }
+        if blake3::hash(&data).as_bytes() != &self.plan.chunk_hashes[index as usize] {
+            return Err(EngineError::InvalidTransfer("source file changed".into()));
+        }
+        Ok(TransferData {
+            tid: 0,
+            idx: index,
+            data: ByteString(data),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FileOffer {
+    inner: TransferOffer,
+}
+
+impl FileOffer {
+    pub fn new(offer: TransferOffer) -> Result<Self, EngineError> {
+        if offer.chunk_size != CHUNK_SIZE {
+            return Err(EngineError::InvalidTransfer(
+                "chunk_size must be 16384".into(),
+            ));
+        }
+        if offer.chunk_count != chunk_count(offer.size)? {
+            return Err(EngineError::InvalidTransfer("invalid chunk count".into()));
+        }
+        if offer.name.is_empty()
+            || offer.name.len() > 255
+            || Path::new(&offer.name)
+                .file_name()
+                .is_none_or(|name| name != offer.name.as_str())
+        {
+            return Err(EngineError::InvalidTransfer("invalid file name".into()));
+        }
+        if let Some(hashes) = &offer.chunk_hashes
+            && (hashes.0.len() != offer.chunk_count as usize * 32
+                || offer.chunk_count > MAX_INLINE_CHUNKS)
+        {
+            return Err(EngineError::InvalidTransfer("invalid chunk hashes".into()));
+        }
+        Ok(Self { inner: offer })
+    }
+
+    pub fn message(&self) -> &TransferOffer {
+        &self.inner
+    }
+
+    pub fn chunk_hash(&self, index: u32) -> Option<[u8; 32]> {
+        let bytes = self.inner.chunk_hashes.as_ref()?.0.as_slice();
+        let start = index as usize * 32;
+        bytes
+            .get(start..start + 32)
+            .map(|hash| hash.try_into().expect("validated 32-byte chunk hash"))
+    }
+}
+
+#[derive(Debug)]
+pub struct Sender {
+    tid: u64,
+    chunker: Chunker,
+    have: ChunkBitmap,
+    next: u32,
+    in_flight: VecDeque<u32>,
+}
+
+impl Sender {
+    pub fn new(tid: u64, chunker: Chunker) -> Self {
+        let have = ChunkBitmap::new(chunker.plan.chunk_count);
+        Self {
+            tid,
+            chunker,
+            have,
+            next: 0,
+            in_flight: VecDeque::new(),
+        }
+    }
+
+    pub fn resume(&mut self, accept: TransferAccept) -> Result<Vec<TransferData>, EngineError> {
+        if accept.tid != self.tid {
+            return Err(EngineError::UnknownTransfer(accept.tid));
+        }
+        self.have = ChunkBitmap::from_bytes(accept.have.0, self.chunker.plan.chunk_count)?;
+        self.next = 0;
+        self.in_flight.clear();
+        self.fill()
+    }
+
+    pub fn next_batch(&mut self) -> Result<Vec<TransferData>, EngineError> {
+        self.fill()
+    }
+
+    pub fn acknowledge(&mut self, index: u32) -> Result<(), EngineError> {
+        if !self.in_flight.iter().any(|in_flight| *in_flight == index) {
+            return Err(EngineError::InvalidMessage(
+                "chunk was not in flight".into(),
+            ));
+        }
+        self.in_flight.retain(|in_flight| *in_flight != index);
+        self.have.insert(index)?;
+        Ok(())
+    }
+
+    pub fn finish(&self, req: u32) -> Result<TransferEnd, EngineError> {
+        if self.have.count() != self.chunker.plan.chunk_count || !self.in_flight.is_empty() {
+            return Err(EngineError::Incomplete(self.tid));
+        }
+        Ok(TransferEnd {
+            tid: self.tid,
+            ok: true,
+            blake3: self.chunker.plan.blake3,
+            req,
+        })
+    }
+
+    pub fn bytes_acked(&self) -> u64 {
+        (0..self.chunker.plan.chunk_count)
+            .filter(|index| self.have.contains(*index))
+            .map(|index| chunk_len(self.chunker.plan.size, index).unwrap_or(0) as u64)
+            .sum()
+    }
+
+    fn fill(&mut self) -> Result<Vec<TransferData>, EngineError> {
+        let mut batch = Vec::new();
+        while self.in_flight.len() < WINDOW_SIZE && self.next < self.chunker.plan.chunk_count {
+            let index = self.next;
+            self.next += 1;
+            if self.have.contains(index) {
+                continue;
+            }
+            let mut data = self.chunker.chunk(index)?;
+            data.tid = self.tid;
+            self.in_flight.push_back(index);
+            batch.push(data);
+        }
+        Ok(batch)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ResumeMetadata {
+    #[serde(rename = "1")]
+    tid: u64,
+    #[serde(rename = "2", with = "hash_serde")]
+    sha256: [u8; 32],
+    #[serde(rename = "3")]
+    size: u64,
+    #[serde(rename = "4")]
+    chunk_size: u32,
+    #[serde(rename = "5")]
+    chunk_count: u32,
+    #[serde(rename = "6")]
+    have: ByteString,
+    #[serde(rename = "7", with = "hash_serde")]
+    peer: DeviceId,
+    #[serde(rename = "8")]
+    name: String,
+}
+
+mod hash_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer, const N: usize>(
+        value: &[u8; N],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serde_bytes::Bytes::new(value).serialize(serializer)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>, const N: usize>(
+        deserializer: D,
+    ) -> Result<[u8; N], D::Error> {
+        let bytes = serde_bytes::ByteBuf::deserialize(deserializer)?;
+        bytes
+            .as_ref()
+            .try_into()
+            .map_err(|_| serde::de::Error::invalid_length(bytes.len(), &"a fixed-size byte string"))
+    }
+}
+
+pub trait ChunkStorage: Send {
+    type Output;
+    fn set_len(&mut self, len: u64) -> Result<(), EngineError>;
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), EngineError>;
+    fn read_at(&mut self, offset: u64, data: &mut [u8]) -> Result<(), EngineError>;
+    fn sync(&mut self) -> Result<(), EngineError>;
+    fn commit(&mut self, name: &str) -> Result<Self::Output, EngineError>;
+}
+
+#[derive(Debug)]
+pub struct FileChunkStorage {
+    file: File,
+    part_path: PathBuf,
+}
+
+impl ChunkStorage for FileChunkStorage {
+    type Output = PathBuf;
+    fn set_len(&mut self, len: u64) -> Result<(), EngineError> {
+        self.file.set_len(len)?;
+        Ok(())
+    }
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), EngineError> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(data)?;
+        Ok(())
+    }
+    fn read_at(&mut self, offset: u64, data: &mut [u8]) -> Result<(), EngineError> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(data)?;
+        Ok(())
+    }
+    fn sync(&mut self) -> Result<(), EngineError> {
+        self.file.sync_data()?;
+        Ok(())
+    }
+    fn commit(&mut self, _name: &str) -> Result<PathBuf, EngineError> {
+        self.file.sync_all()?;
+        let final_path = unique_path(&self.part_path.with_extension(""));
+        fs::rename(&self.part_path, &final_path)?;
+        Ok(final_path)
+    }
+}
+
+#[derive(Debug)]
+pub struct Receiver<S: ChunkStorage = FileChunkStorage> {
+    offer: FileOffer,
+    peer: DeviceId,
+    have: ChunkBitmap,
+    storage: S,
+    meta_path: Option<PathBuf>,
+    sha256: Sha256,
+    blake3: Hasher,
+    complete: bool,
+}
+
+impl Receiver<FileChunkStorage> {
+    pub fn open(
+        offer: TransferOffer,
+        peer: DeviceId,
+        directory: impl AsRef<Path>,
+    ) -> Result<(Self, TransferAccept), EngineError> {
+        fs::create_dir_all(directory.as_ref())?;
+        let offer = FileOffer::new(offer)?;
+        let part_path = directory
+            .as_ref()
+            .join(format!("{}.part", offer.message().name));
+        let meta_path = directory
+            .as_ref()
+            .join(format!("{}.xtmeta", offer.message().name));
+        let mut part = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&part_path)?;
+        let have = if meta_path.exists() {
+            let metadata: ResumeMetadata = decode_metadata(&fs::read(&meta_path)?)?;
+            if metadata.tid != offer.message().tid
+                || metadata.sha256 != offer.message().sha256
+                || metadata.size != offer.message().size
+                || metadata.chunk_size != CHUNK_SIZE
+                || metadata.chunk_count != offer.message().chunk_count
+                || metadata.peer != peer
+                || metadata.name != offer.message().name
+            {
+                return Err(EngineError::InvalidTransfer(
+                    "resume metadata does not match offer".into(),
+                ));
+            }
+            let have = ChunkBitmap::from_bytes(metadata.have.0, offer.message().chunk_count)?;
+            for index in 0..offer.message().chunk_count {
+                if have.contains(index) {
+                    verify_stored_chunk(&offer, &mut part, index)?;
+                }
+            }
+            have
+        } else {
+            part.set_len(0)?;
+            ChunkBitmap::new(offer.message().chunk_count)
+        };
+        part.set_len(offer.message().size)?;
+        let mode = u8::from(have.count() != 0);
+        let accept = TransferAccept {
+            req: offer.message().req,
+            tid: offer.message().tid,
+            mode,
+            have: ByteString(have.bytes().to_vec()),
+        };
+        let receiver = Self {
+            offer,
+            peer,
+            have,
+            storage: FileChunkStorage {
+                file: part,
+                part_path,
+            },
+            meta_path: Some(meta_path),
+            sha256: Sha256::new(),
+            blake3: Hasher::new(),
+            complete: false,
+        };
+        receiver.persist()?;
+        Ok((receiver, accept))
+    }
+}
+
+impl<S: ChunkStorage> Receiver<S> {
+    pub fn with_storage(
+        offer: TransferOffer,
+        peer: DeviceId,
+        mut storage: S,
+    ) -> Result<(Self, TransferAccept), EngineError> {
+        let offer = FileOffer::new(offer)?;
+        let have = ChunkBitmap::new(offer.message().chunk_count);
+        storage.set_len(offer.message().size)?;
+        let accept = TransferAccept {
+            req: offer.message().req,
+            tid: offer.message().tid,
+            mode: 0,
+            have: ByteString(have.bytes().to_vec()),
+        };
+        Ok((
+            Self {
+                offer,
+                peer,
+                have,
+                storage,
+                meta_path: None,
+                sha256: Sha256::new(),
+                blake3: Hasher::new(),
+                complete: false,
+            },
+            accept,
+        ))
+    }
+
+    pub fn receive(&mut self, data: TransferData) -> Result<bool, EngineError> {
+        if data.tid != self.offer.message().tid {
+            return Err(EngineError::UnknownTransfer(data.tid));
+        }
+        if self.complete {
+            return Err(EngineError::InvalidMessage(
+                "transfer already complete".into(),
+            ));
+        }
+        let expected = chunk_len(self.offer.message().size, data.idx)?;
+        if data.data.0.len() != expected {
+            return Err(EngineError::InvalidMessage("invalid chunk length".into()));
+        }
+        if let Some(hash) = self.offer.chunk_hash(data.idx)
+            && blake3::hash(&data.data.0).as_bytes() != &hash
+        {
+            return Err(EngineError::ChunkHash(data.idx));
+        }
+        self.storage
+            .write_at(data.idx as u64 * CHUNK_SIZE as u64, &data.data.0)?;
+        self.storage.sync()?;
+        self.have.insert(data.idx)?;
+        self.persist()?;
+        Ok(self.have.count() == self.offer.message().chunk_count)
+    }
+
+    pub fn accept(&self) -> TransferAccept {
+        TransferAccept {
+            req: self.offer.message().req,
+            tid: self.offer.message().tid,
+            mode: u8::from(self.have.count() != 0),
+            have: ByteString(self.have.bytes().to_vec()),
+        }
+    }
+
+    pub fn verify(&mut self, end: &TransferEnd) -> Result<S::Output, EngineError> {
+        if end.tid != self.offer.message().tid || !end.ok {
+            return Err(EngineError::InvalidTransfer(
+                "sender ended with failure".into(),
+            ));
+        }
+        if self.have.count() != self.offer.message().chunk_count {
+            return Err(EngineError::Incomplete(end.tid));
+        }
+        let mut buffer = vec![0; CHUNK_SIZE as usize];
+        let mut offset = 0_u64;
+        while offset < self.offer.message().size {
+            let length = (self.offer.message().size - offset).min(CHUNK_SIZE as u64) as usize;
+            self.storage.read_at(offset, &mut buffer[..length])?;
+            self.sha256.update(&buffer[..length]);
+            self.blake3.update(&buffer[..length]);
+            offset += length as u64;
+        }
+        let sha256: [u8; 32] = self.sha256.clone().finalize().into();
+        if sha256 != self.offer.message().sha256 {
+            return Err(EngineError::FileHash("sha256"));
+        }
+        if self.blake3.clone().finalize().as_bytes() != &end.blake3 {
+            return Err(EngineError::FileHash("blake3"));
+        }
+        self.storage.sync()?;
+        let output = self.storage.commit(&self.offer.message().name)?;
+        if let Some(path) = &self.meta_path {
+            fs::remove_file(path)?;
+        }
+        self.complete = true;
+        Ok(output)
+    }
+
+    fn persist(&self) -> Result<(), EngineError> {
+        let Some(meta_path) = &self.meta_path else {
+            return Ok(());
+        };
+        let metadata = ResumeMetadata {
+            tid: self.offer.message().tid,
+            sha256: self.offer.message().sha256,
+            size: self.offer.message().size,
+            chunk_size: CHUNK_SIZE,
+            chunk_count: self.offer.message().chunk_count,
+            have: ByteString(self.have.bytes().to_vec()),
+            peer: self.peer,
+            name: self.offer.message().name.clone(),
+        };
+        let mut encoded = Vec::new();
+        ciborium::into_writer(&metadata, &mut encoded)
+            .map_err(|error| EngineError::InvalidTransfer(error.to_string()))?;
+        let temporary = meta_path.with_extension("xtmeta.tmp");
+        let mut file = File::create(&temporary)?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        fs::rename(temporary, meta_path)?;
+        Ok(())
+    }
+}
+
+fn decode_metadata(bytes: &[u8]) -> Result<ResumeMetadata, EngineError> {
+    ciborium::from_reader(bytes).map_err(|error| EngineError::InvalidTransfer(error.to_string()))
+}
+
+fn verify_stored_chunk(offer: &FileOffer, file: &mut File, index: u32) -> Result<(), EngineError> {
+    file.seek(SeekFrom::Start(index as u64 * CHUNK_SIZE as u64))?;
+    let mut data = vec![0; chunk_len(offer.message().size, index)?];
+    file.read_exact(&mut data)?;
+    if blake3::hash(&data).as_bytes()
+        != &offer.chunk_hash(index).ok_or_else(|| {
+            EngineError::InvalidTransfer("resume requires per-chunk hashes".into())
+        })?
+    {
+        return Err(EngineError::ChunkHash(index));
+    }
+    Ok(())
+}
+
+fn unique_path(original: &Path) -> PathBuf {
+    if !original.exists() {
+        return original.to_path_buf();
+    }
+    let stem = original.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = original.extension().map(|value| value.to_string_lossy());
+    for number in 1_u32.. {
+        let name = match &extension {
+            Some(extension) => format!("{stem} ({number}).{extension}"),
+            None => format!("{stem} ({number})"),
+        };
+        let candidate = original.with_file_name(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn chunk_count(size: u64) -> Result<u32, EngineError> {
+    let count = size.div_ceil(CHUNK_SIZE as u64);
+    u32::try_from(count).map_err(|_| EngineError::InvalidTransfer("file too large".into()))
+}
+
+fn chunk_len(size: u64, index: u32) -> Result<usize, EngineError> {
+    let count = chunk_count(size)?;
+    if index >= count {
+        return Err(EngineError::InvalidMessage(
+            "chunk index out of range".into(),
+        ));
+    }
+    let offset = index as u64 * CHUNK_SIZE as u64;
+    Ok((size - offset).min(CHUNK_SIZE as u64) as usize)
+}
+
+fn read_chunk(file: &mut File, buffer: &mut [u8]) -> Result<usize, EngineError> {
+    let mut read = 0;
+    while read < buffer.len() {
+        let count = file.read(&mut buffer[read..])?;
+        if count == 0 {
+            break;
+        }
+        read += count;
+    }
+    Ok(read)
+}

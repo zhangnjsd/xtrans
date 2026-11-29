@@ -1,0 +1,18 @@
+[package]
+name = "xtrans-link-ble"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = "0.1.89"
+btleplug = "0.13.5"
+ciborium.workspace = true
+futures-util = "0.3.31"
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid = "1.18.1"
+xtrans-proto = { path = "../xtrans-proto" }
+
+[dev-dependencies]

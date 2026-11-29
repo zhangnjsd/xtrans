@@ -1,0 +1,29 @@
+[package]
+name = "xtrans-mobile"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0"
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+blake3 = "1.8.8"
+ciborium = "0.2.2"
+rand = "0.10.0"
+serde = { version = "1.0.228", features = ["derive"] }
+sha2 = "0.10.9"
+thiserror = "2.0.17"
+uniffi = { version = "0.33.0", features = ["cli"] }
+xtrans-core = { path = "../xtrans-core" }
+xtrans-proto = { path = "../xtrans-proto" }
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[build-dependencies]
+uniffi = { version = "0.33.0", features = ["build"] }

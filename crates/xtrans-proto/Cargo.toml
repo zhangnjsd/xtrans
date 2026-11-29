@@ -1,0 +1,15 @@
+[package]
+name = "xtrans-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+ciborium.workspace = true
+serde.workspace = true
+serde_bytes = "0.11.19"
+thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true

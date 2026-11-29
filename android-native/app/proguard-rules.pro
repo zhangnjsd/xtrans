@@ -1,0 +1,3 @@
+-keep class uniffi.xtrans.** { *; }
+-keep class com.sun.jna.** { *; }
+-dontwarn java.awt.**

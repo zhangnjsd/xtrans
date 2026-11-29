@@ -1,0 +1,22 @@
+[package]
+name = "xtransd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "xtransd"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+confy.workspace = true
+directories.workspace = true
+serde.workspace = true
+tokio.workspace = true
+toml = "0.9.12"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ksni = { version = "0.3.3", features = ["tokio"] }
+serde_json = "1.0.149"
+xtrans-core = { path = "../../crates/xtrans-core" }

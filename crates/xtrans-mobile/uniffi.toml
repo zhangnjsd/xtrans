@@ -1,0 +1,6 @@
+[crate-roots]
+xtrans_mobile = "."
+
+[crates.xtrans_mobile.bindings.kotlin]
+package_name = "uniffi.xtrans"
+cdylib_name = "xtrans_mobile"
