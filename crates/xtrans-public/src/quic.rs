@@ -1,10 +1,14 @@
 use crate::{Error, Result};
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig};
-use rustls::{RootCertStore, client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier}, pki_types::{CertificateDer, ServerName, UnixTime}};
-use x509_parser::prelude::FromDer;
+use rustls::{
+    RootCertStore,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
 use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use x509_parser::prelude::FromDer;
 
 const ALPN: &[u8] = b"xtrans/1";
 const MAX_FRAME: usize = 1_048_576;
@@ -17,27 +21,45 @@ pub struct QuicConfig {
 
 impl QuicConfig {
     pub fn self_signed(hostname: &str) -> Result<Self> {
-        let certified = rcgen::generate_simple_self_signed(vec![hostname.to_owned()]).map_err(|e| Error::Quic(e.to_string()))?;
+        let certified = rcgen::generate_simple_self_signed(vec![hostname.to_owned()])
+            .map_err(|e| Error::Quic(e.to_string()))?;
         Ok(Self {
             certificate: certified.cert.der().clone(),
-            private_key: certified.signing_key.serialize_der().try_into().map_err(|_| Error::Quic("invalid private key".into()))?,
+            private_key: certified
+                .signing_key
+                .serialize_der()
+                .try_into()
+                .map_err(|_| Error::Quic("invalid private key".into()))?,
             expected_peer_spki_sha256: None,
         })
     }
 
-    pub fn pin_peer_spki(mut self, hash: [u8; 32]) -> Self { self.expected_peer_spki_sha256 = Some(hash); self }
+    pub fn pin_peer_spki(mut self, hash: [u8; 32]) -> Self {
+        self.expected_peer_spki_sha256 = Some(hash);
+        self
+    }
 
     pub fn peer_spki_sha256(&self) -> [u8; 32] {
-        let (_, certificate) = x509_parser::certificate::X509Certificate::from_der(&self.certificate).expect("QuicConfig always holds DER");
+        let (_, certificate) =
+            x509_parser::certificate::X509Certificate::from_der(&self.certificate)
+                .expect("QuicConfig always holds DER");
         Sha256::digest(certificate.public_key().raw).into()
     }
 
     fn server(&self) -> Result<ServerConfig> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(rustls::DEFAULT_VERSIONS).map_err(|e| Error::Quic(e.to_string()))?.with_no_client_auth().with_single_cert(vec![self.certificate.clone()], self.private_key.clone_key()).map_err(|e| Error::Quic(e.to_string()))?;
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+            .map_err(|e| Error::Quic(e.to_string()))?
+            .with_no_client_auth()
+            .with_single_cert(vec![self.certificate.clone()], self.private_key.clone_key())
+            .map_err(|e| Error::Quic(e.to_string()))?;
         tls.alpn_protocols = vec![ALPN.to_vec()];
-        let mut config = ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| Error::Quic(e.to_string()))?));
+        let mut config = ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+                .map_err(|e| Error::Quic(e.to_string()))?,
+        ));
         let transport = quinn::TransportConfig::default();
         config.transport_config(Arc::new(transport));
         Ok(config)
@@ -47,30 +69,52 @@ impl QuicConfig {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let roots = RootCertStore::empty();
-        let mut tls = rustls::ClientConfig::builder_with_provider(provider).with_protocol_versions(rustls::DEFAULT_VERSIONS).map_err(|e| Error::Quic(e.to_string()))?.with_root_certificates(roots).with_no_client_auth();
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+            .map_err(|e| Error::Quic(e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         tls.alpn_protocols = vec![ALPN.to_vec()];
-        tls.dangerous().set_certificate_verifier(Arc::new(PinnedVerifier { expected: self.expected_peer_spki_sha256 }));
-        let mut config = ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| Error::Quic(e.to_string()))?));
+        tls.dangerous()
+            .set_certificate_verifier(Arc::new(PinnedVerifier {
+                expected: self.expected_peer_spki_sha256,
+            }));
+        let mut config = ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+                .map_err(|e| Error::Quic(e.to_string()))?,
+        ));
         let mut transport = quinn::TransportConfig::default();
-        transport.max_idle_timeout(Some(quinn::IdleTimeout::try_from(std::time::Duration::from_secs(30)).map_err(|e| Error::Quic(e.to_string()))?));
+        transport.max_idle_timeout(Some(
+            quinn::IdleTimeout::try_from(std::time::Duration::from_secs(30))
+                .map_err(|e| Error::Quic(e.to_string()))?,
+        ));
         config.transport_config(Arc::new(transport));
         Ok(config)
     }
 }
 
 impl std::fmt::Debug for QuicConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("QuicConfig").field("pinned", &self.expected_peer_spki_sha256.is_some()).finish_non_exhaustive() }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuicConfig")
+            .field("pinned", &self.expected_peer_spki_sha256.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
-pub struct QuicListener { endpoint: Endpoint }
+pub struct QuicListener {
+    endpoint: Endpoint,
+}
 
 impl QuicListener {
     pub fn bind(address: SocketAddr, config: &QuicConfig) -> Result<Self> {
-        let endpoint = Endpoint::server(config.server()?, address).map_err(|e| Error::Quic(e.to_string()))?;
+        let endpoint =
+            Endpoint::server(config.server()?, address).map_err(|e| Error::Quic(e.to_string()))?;
         Ok(Self { endpoint })
     }
 
-    pub fn local_addr(&self) -> Result<SocketAddr> { Ok(self.endpoint.local_addr()?) }
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.endpoint.local_addr()?)
+    }
 
     pub async fn accept(&self) -> Result<Option<QuicConnection>> {
         let incoming = self.endpoint.accept().await;
@@ -85,66 +129,149 @@ impl QuicListener {
 }
 
 #[derive(Clone)]
-pub struct QuicConnection { connection: Connection }
+pub struct QuicConnection {
+    connection: Connection,
+}
 
 impl QuicConnection {
     pub async fn connect(address: SocketAddr, config: &QuicConfig) -> Result<Self> {
         let mut endpoint = Endpoint::client("0.0.0.0:0".parse().expect("valid bind address"))?;
         endpoint.set_default_client_config(config.client()?);
-        let connection = endpoint.connect(address, "xtrans").map_err(|e| Error::Quic(e.to_string()))?.await.map_err(|e| Error::Quic(e.to_string()))?;
+        let connection = endpoint
+            .connect(address, "xtrans")
+            .map_err(|e| Error::Quic(e.to_string()))?
+            .await
+            .map_err(|e| Error::Quic(e.to_string()))?;
         Ok(Self { connection })
     }
 
     pub async fn open_control(&self) -> Result<QuicStream> {
-        let (send, recv) = self.connection.open_bi().await.map_err(|e| Error::Quic(e.to_string()))?;
+        let (send, recv) = self
+            .connection
+            .open_bi()
+            .await
+            .map_err(|e| Error::Quic(e.to_string()))?;
         Ok(QuicStream { send, recv })
     }
 
     pub async fn accept_control(&self) -> Result<QuicStream> {
-        let (send, recv) = self.connection.accept_bi().await.map_err(|e| Error::Quic(e.to_string()))?;
+        let (send, recv) = self
+            .connection
+            .accept_bi()
+            .await
+            .map_err(|e| Error::Quic(e.to_string()))?;
         Ok(QuicStream { send, recv })
     }
 
-    pub async fn open_data(&self) -> Result<SendStream> { self.connection.open_uni().await.map_err(|e| Error::Quic(e.to_string())) }
-    pub async fn accept_data(&self) -> Result<RecvStream> { self.connection.accept_uni().await.map_err(|e| Error::Quic(e.to_string())) }
-    pub fn remote_address(&self) -> SocketAddr { self.connection.remote_address() }
-    pub fn close(&self) { self.connection.close(0u32.into(), b"closed"); }
+    pub async fn open_data(&self) -> Result<SendStream> {
+        self.connection
+            .open_uni()
+            .await
+            .map_err(|e| Error::Quic(e.to_string()))
+    }
+    pub async fn accept_data(&self) -> Result<RecvStream> {
+        self.connection
+            .accept_uni()
+            .await
+            .map_err(|e| Error::Quic(e.to_string()))
+    }
+    pub fn remote_address(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
+    pub fn close(&self) {
+        self.connection.close(0u32.into(), b"closed");
+    }
 }
 
-pub struct QuicStream { pub send: SendStream, pub recv: RecvStream }
+pub struct QuicStream {
+    pub send: SendStream,
+    pub recv: RecvStream,
+}
 
 impl QuicStream {
     pub async fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
-        if frame.len() > MAX_FRAME { return Err(Error::InvalidArgument("frame exceeds relay maximum".into())); }
-        self.send.write_u32(frame.len() as u32).await.map_err(|e| Error::Quic(e.to_string()))?;
-        self.send.write_all(frame).await.map_err(|e| Error::Quic(e.to_string()))?;
+        if frame.len() > MAX_FRAME {
+            return Err(Error::InvalidArgument("frame exceeds relay maximum".into()));
+        }
+        self.send
+            .write_u32(frame.len() as u32)
+            .await
+            .map_err(|e| Error::Quic(e.to_string()))?;
+        self.send
+            .write_all(frame)
+            .await
+            .map_err(|e| Error::Quic(e.to_string()))?;
         Ok(())
     }
 
     pub async fn recv_frame(&mut self) -> Result<Vec<u8>> {
-        let length = self.recv.read_u32().await.map_err(|e| Error::Quic(e.to_string()))? as usize;
-        if length > MAX_FRAME { return Err(Error::InvalidResponse("oversized QUIC frame".into())); }
+        let length = self
+            .recv
+            .read_u32()
+            .await
+            .map_err(|e| Error::Quic(e.to_string()))? as usize;
+        if length > MAX_FRAME {
+            return Err(Error::InvalidResponse("oversized QUIC frame".into()));
+        }
         let mut bytes = vec![0; length];
-        self.recv.read_exact(&mut bytes).await.map_err(|e| Error::Quic(e.to_string()))?;
+        self.recv
+            .read_exact(&mut bytes)
+            .await
+            .map_err(|e| Error::Quic(e.to_string()))?;
         Ok(bytes)
     }
 
-    pub async fn finish(mut self) -> Result<()> { self.send.finish().map_err(|e| Error::Quic(e.to_string()))?; Ok(()) }
+    pub async fn finish(mut self) -> Result<()> {
+        self.send.finish().map_err(|e| Error::Quic(e.to_string()))?;
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
-struct PinnedVerifier { expected: Option<[u8; 32]> }
+struct PinnedVerifier {
+    expected: Option<[u8; 32]>,
+}
 
 impl ServerCertVerifier for PinnedVerifier {
-    fn verify_server_cert(&self, end_entity: &CertificateDer<'_>, _intermediates: &[CertificateDer<'_>], _server_name: &ServerName<'_>, _ocsp_response: &[u8], _now: UnixTime) -> std::result::Result<ServerCertVerified, rustls::Error> {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         if let Some(expected) = self.expected {
-            let (_, cert) = x509_parser::certificate::X509Certificate::from_der(end_entity).map_err(|_| rustls::Error::General("invalid peer certificate".into()))?;
+            let (_, cert) = x509_parser::certificate::X509Certificate::from_der(end_entity)
+                .map_err(|_| rustls::Error::General("invalid peer certificate".into()))?;
             let actual: [u8; 32] = Sha256::digest(cert.public_key().raw).into();
-            if actual != expected { return Err(rustls::Error::General("peer certificate fingerprint mismatch".into())); }
+            if actual != expected {
+                return Err(rustls::Error::General(
+                    "peer certificate fingerprint mismatch".into(),
+                ));
+            }
         }
         Ok(ServerCertVerified::assertion())
     }
-    fn verify_tls12_signature(&self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &rustls::DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> { Ok(HandshakeSignatureValid::assertion()) }
-    fn verify_tls13_signature(&self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &rustls::DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> { Ok(HandshakeSignatureValid::assertion()) }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> { rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes() }
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }

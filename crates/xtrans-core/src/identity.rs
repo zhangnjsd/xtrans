@@ -9,8 +9,6 @@ use thiserror::Error;
 use x25519_dalek::{PublicKey as XPublicKey, StaticSecret};
 use zeroize::ZeroizeOnDrop;
 
-const DEVICE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-
 #[derive(Debug, Error)]
 pub enum IdentityError {
     #[error("identity I/O failed: {0}")]
@@ -97,28 +95,18 @@ impl Identity {
     }
 }
 
+const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
 pub struct DeviceDisplay([u8; 8]);
 
 impl fmt::Display for DeviceDisplay {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut encoded = String::with_capacity(13);
-        let mut accumulator = 0_u32;
-        let mut bits = 0_u8;
-        for byte in self.0 {
-            accumulator = (accumulator << 8) | u32::from(byte);
-            bits += 8;
-            while bits >= 5 {
-                bits -= 5;
-                encoded.push(char::from(
-                    DEVICE_ALPHABET[((accumulator >> bits) & 31) as usize],
-                ));
-            }
-        }
-        if bits > 0 {
-            encoded.push(char::from(
-                DEVICE_ALPHABET[((accumulator << (5 - bits)) & 31) as usize],
-            ));
-        }
+        // The display form carries the top 50 bits of the 64-bit ID as 10 Crockford digits.
+        let value = u64::from_be_bytes(self.0) >> 14;
+        let encoded: String = (0..10)
+            .rev()
+            .map(|index| CROCKFORD[((value >> (index * 5)) & 31) as usize] as char)
+            .collect();
         write!(formatter, "XT-{}-{}", &encoded[..5], &encoded[5..10])
     }
 }

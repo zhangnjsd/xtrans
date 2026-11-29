@@ -14,7 +14,11 @@ pub enum TokenAuth {
 
 impl TokenAuth {
     pub fn new(required: bool) -> Self {
-        if required { Self::Required } else { Self::Disabled }
+        if required {
+            Self::Required
+        } else {
+            Self::Disabled
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -29,7 +33,12 @@ impl TokenAuth {
         hex_sha256(token.as_bytes())
     }
 
-    pub fn device_id(&self, headers: &HeaderMap, device_id: &str, db: &crate::Database) -> Result<String, Error> {
+    pub fn device_id(
+        &self,
+        headers: &HeaderMap,
+        device_id: &str,
+        db: &crate::Database,
+    ) -> Result<String, Error> {
         match self {
             Self::Disabled => Ok(format!("device:{device_id}")),
             Self::Required => {
@@ -42,14 +51,22 @@ impl TokenAuth {
                 if token.is_empty() {
                     return Err(Error::Unauthorized);
                 }
-                db.token_device(&Self::hash(token))?.ok_or(Error::Unauthorized)
+                db.token_device(&Self::hash(token))?
+                    .ok_or(Error::Unauthorized)
             }
         }
     }
 
-    pub fn ws_device_id(&self, headers: &HeaderMap, token: Option<&str>, db: &crate::Database) -> Result<String, Error> {
+    pub fn ws_device_id(
+        &self,
+        headers: &HeaderMap,
+        token: Option<&str>,
+        db: &crate::Database,
+    ) -> Result<String, Error> {
         match self {
-            Self::Disabled => Ok(token.map(|v| format!("device:{v}")).unwrap_or_else(|| "anonymous".into())),
+            Self::Disabled => Ok(token
+                .map(|v| format!("device:{v}"))
+                .unwrap_or_else(|| "anonymous".into())),
             Self::Required => {
                 let token = headers
                     .get(AUTHORIZATION)
@@ -58,7 +75,8 @@ impl TokenAuth {
                     .or(token)
                     .filter(|v| !v.is_empty())
                     .ok_or(Error::Unauthorized)?;
-                db.token_device(&Self::hash(token))?.ok_or(Error::Unauthorized)
+                db.token_device(&Self::hash(token))?
+                    .ok_or(Error::Unauthorized)
             }
         }
     }
@@ -70,7 +88,10 @@ pub fn verify_hash(token: &str, expected: &str) -> bool {
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -86,7 +107,11 @@ mod tests {
         db.register_token(&hash, "device-a", 0).unwrap();
         assert!(verify_hash(&token, &hash));
         assert!(!verify_hash("wrong", &hash));
-        assert_eq!(auth.ws_device_id(&HeaderMap::new(), Some(&token), &db).unwrap(), "device-a");
+        assert_eq!(
+            auth.ws_device_id(&HeaderMap::new(), Some(&token), &db)
+                .unwrap(),
+            "device-a"
+        );
         assert!(auth.ws_device_id(&HeaderMap::new(), None, &db).is_err());
     }
 }

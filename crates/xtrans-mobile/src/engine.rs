@@ -183,7 +183,7 @@ impl MobileEngine {
         p2p: Box<dyn PlatformWifiP2p>,
         files: Box<dyn PlatformFileStore>,
     ) -> Result<Self, MobileError> {
-        if config.device_name.as_bytes().len() > 64 || config.device_name.is_empty() {
+        if config.device_name.len() > 64 || config.device_name.is_empty() {
             return Err(MobileError::InvalidInput {
                 message: "device name must contain 1 to 64 UTF-8 bytes".into(),
             });

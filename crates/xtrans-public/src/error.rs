@@ -3,7 +3,10 @@ pub enum Error {
     #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
     #[error("HTTP {status}: {message}")]
-    HttpStatus { status: reqwest::StatusCode, message: String },
+    HttpStatus {
+        status: reqwest::StatusCode,
+        message: String,
+    },
     #[error("WebSocket: {0}")]
     WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
     #[error("I/O: {0}")]

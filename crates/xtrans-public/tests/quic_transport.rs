@@ -6,7 +6,9 @@ async fn pinned_control_and_data_streams() {
     let pin = server.peer_spki_sha256();
     let listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), &server).unwrap();
     let address = listener.local_addr().unwrap();
-    let client = QuicConfig::self_signed("xtrans").unwrap().pin_peer_spki(pin);
+    let client = QuicConfig::self_signed("xtrans")
+        .unwrap()
+        .pin_peer_spki(pin);
     let handle = tokio::spawn(async move {
         let connection = listener.accept().await.unwrap().unwrap();
         let mut control = connection.accept_control().await.unwrap();
@@ -33,7 +35,9 @@ async fn wrong_certificate_pin_is_rejected() {
     let server = QuicConfig::self_signed("xtrans").unwrap();
     let listener = QuicListener::bind("127.0.0.1:0".parse().unwrap(), &server).unwrap();
     let address = listener.local_addr().unwrap();
-    let client = QuicConfig::self_signed("xtrans").unwrap().pin_peer_spki([7; 32]);
+    let client = QuicConfig::self_signed("xtrans")
+        .unwrap()
+        .pin_peer_spki([7; 32]);
     let accepted = tokio::spawn(async move { listener.accept().await });
     assert!(QuicConnection::connect(address, &client).await.is_err());
     accepted.abort();

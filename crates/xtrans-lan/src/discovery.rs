@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use mdns_sd::Receiver;
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use xtrans_core::identity::Identity;
 use xtrans_proto::consts::{Caps, MDNS_SERVICE};
 use xtrans_proto::msg::Platform;
@@ -49,7 +49,7 @@ impl Discovery {
         capabilities: Caps,
         port: u16,
     ) -> Result<()> {
-        let id = identity.display_id().to_string();
+        let id = encode_device_id(&identity.device_id());
         let properties = [
             ("v".to_string(), "1".to_string()),
             ("id".to_string(), id.clone()),
@@ -121,42 +121,30 @@ fn peer_from_service(
         name: properties.get_property_val_str("name")?.to_string(),
         platform,
         capabilities,
-        addresses: addresses.iter().map(mdns_sd::ScopedIp::to_ip_addr).collect(),
+        addresses: addresses
+            .iter()
+            .map(mdns_sd::ScopedIp::to_ip_addr)
+            .collect(),
         port,
     })
 }
 
+/// Formats a device ID as the 16 hexadecimal digits carried in mDNS TXT.
+pub fn encode_device_id(id: &[u8; 8]) -> String {
+    id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Parses the 16 hexadecimal digits carried in mDNS TXT.
 pub fn decode_device_id(value: &str) -> Option<[u8; 8]> {
-    if let Some(hex) = value.strip_prefix("hex:") {
-        let bytes = hex.as_bytes();
-        if bytes.len() == 16 && bytes.iter().all(u8::is_ascii_hexdigit) {
-            let mut id = [0; 8];
-            for (index, slot) in id.iter_mut().enumerate() {
-                *slot = (digit(bytes[index * 2])? << 4) | digit(bytes[index * 2 + 1])?;
-            }
-            return Some(id);
-        }
+    let bytes = value.as_bytes();
+    if bytes.len() != 16 || !bytes.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
-    let text = value.strip_prefix("XT-").unwrap_or(value).replace('-', "");
-    if text.len() != 13 {
-        return None;
+    let mut id = [0; 8];
+    for (index, slot) in id.iter_mut().enumerate() {
+        *slot = (digit(bytes[index * 2])? << 4) | digit(bytes[index * 2 + 1])?;
     }
-    let mut bits = 0_u64;
-    let mut count = 0_u8;
-    let mut output = Vec::with_capacity(8);
-    for byte in text.bytes() {
-        let index = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-            .iter()
-            .position(|candidate| *candidate == byte.to_ascii_uppercase())? as u64;
-        bits = (bits << 5) | u64::from(index);
-        count += 5;
-        while count >= 8 {
-            count -= 8;
-            output.push(((bits >> count) & 255) as u8);
-        }
-    }
-    output.try_into().ok()
+    Some(id)
 }
 
 fn digit(byte: u8) -> Option<u8> {
@@ -191,7 +179,6 @@ fn parse_platform(value: &str) -> Option<Platform> {
 mod tests {
     use std::collections::{HashMap, HashSet};
 
-
     use super::*;
 
     #[test]
@@ -205,7 +192,7 @@ mod tests {
             47820,
             HashMap::from([
                 ("v".to_string(), "1".to_string()),
-                ("id".to_string(), identity.display_id().to_string()),
+                ("id".to_string(), encode_device_id(&identity.device_id())),
                 ("name".to_string(), "laptop".to_string()),
                 ("plat".to_string(), "linux".to_string()),
                 ("caps".to_string(), "68".to_string()),
@@ -214,9 +201,12 @@ mod tests {
         )
         .expect("service info");
         let addresses = HashSet::from(["192.168.1.2".parse::<IpAddr>().unwrap().into()]);
-        let found = peer_from_service(info.get_properties(), &addresses, info.get_port()).unwrap_or_else(|| {
-        panic!("resolved peer: {:?}", info.get_properties());
-    });
+        assert_eq!(decode_device_id("not-hex"), None);
+        assert_eq!(decode_device_id("0123"), None);
+        let found = peer_from_service(info.get_properties(), &addresses, info.get_port())
+            .unwrap_or_else(|| {
+                panic!("resolved peer: {:?}", info.get_properties());
+            });
         assert_eq!(found.device_id, identity.device_id());
         assert_eq!(found.port, 47820);
         assert_eq!(found.capabilities, 68);

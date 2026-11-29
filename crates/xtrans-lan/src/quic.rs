@@ -5,14 +5,14 @@ use std::{
 };
 
 use quinn::{
-    crypto::rustls::{QuicClientConfig, QuicServerConfig},
     ClientConfig, Endpoint, IdleTimeout, ServerConfig, TransportConfig,
+    crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
 use rustls::{
+    DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     pki_types::{CertificateDer, ServerName, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
-    DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
 use xtrans_core::identity::Identity;
 use xtrans_proto::consts::{ALPN, DEFAULT_QUIC_PORT};
@@ -28,10 +28,7 @@ fn transport_config() -> TransportConfig {
     config
 }
 
-fn endpoint(
-    identity: &Identity,
-    server: Option<ServerConfig>,
-) -> Result<(Endpoint, SocketAddr)> {
+fn endpoint(identity: &Identity, server: Option<ServerConfig>) -> Result<(Endpoint, SocketAddr)> {
     endpoint_on(identity, server, "0.0.0.0")
 }
 
@@ -73,7 +70,14 @@ pub(crate) fn endpoint_pair(identity: &Identity) -> Result<(Endpoint, SocketAddr
     endpoint(identity, Some(server))
 }
 
+/// Selects the ring backend once; both ring and aws-lc-rs are in the dependency
+/// graph, so rustls cannot pick a process-wide default on its own.
+fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 fn client_config(identity: &Identity) -> Result<ClientConfig> {
+    install_crypto_provider();
     let (cert, key) = tls_material(identity)?;
     let mut crypto = rustls::ClientConfig::builder()
         .dangerous()
@@ -90,10 +94,15 @@ fn client_config(identity: &Identity) -> Result<ClientConfig> {
 
 fn tls_material(
     identity: &Identity,
-) -> Result<(CertificateDer<'static>, rustls::pki_types::PrivateKeyDer<'static>)> {
+) -> Result<(
+    CertificateDer<'static>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+)> {
     let secret = identity.signing_key().to_keypair_bytes();
-    let mut pkcs8 = vec![0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70,
-        0x04, 0x22, 0x04, 0x20];
+    let mut pkcs8 = vec![
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
     pkcs8.extend_from_slice(&secret[..32]);
     let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8);
     let key = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&key_der, &rcgen::PKCS_ED25519)
@@ -116,6 +125,7 @@ fn tls_material(
 }
 
 pub(crate) fn server_config(identity: &Identity) -> Result<ServerConfig> {
+    install_crypto_provider();
     let (cert, key) = tls_material(identity)?;
     let mut crypto = rustls::ServerConfig::builder()
         .with_client_cert_verifier(Arc::new(PinnedPeerVerifier))
@@ -141,7 +151,13 @@ impl ServerCertVerifier for PinnedPeerVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        verify_server_certificate(end_entity, _intermediates, _server_name, _ocsp_response, _now)?;
+        verify_server_certificate(
+            end_entity,
+            _intermediates,
+            _server_name,
+            _ocsp_response,
+            _now,
+        )?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -152,7 +168,9 @@ impl ServerCertVerifier for PinnedPeerVerifier {
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         rustls::crypto::verify_tls13_signature(
-            message, cert, dss,
+            message,
+            cert,
+            dss,
             &rustls::crypto::ring::default_provider().signature_verification_algorithms,
         )
     }
@@ -164,7 +182,9 @@ impl ServerCertVerifier for PinnedPeerVerifier {
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         rustls::crypto::verify_tls13_signature(
-            message, cert, dss,
+            message,
+            cert,
+            dss,
             &rustls::crypto::ring::default_provider().signature_verification_algorithms,
         )
     }
@@ -212,7 +232,9 @@ impl ClientCertVerifier for PinnedPeerVerifier {
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         rustls::crypto::verify_tls13_signature(
-            message, cert, dss,
+            message,
+            cert,
+            dss,
             &rustls::crypto::ring::default_provider().signature_verification_algorithms,
         )
     }
@@ -224,7 +246,9 @@ impl ClientCertVerifier for PinnedPeerVerifier {
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         rustls::crypto::verify_tls13_signature(
-            message, cert, dss,
+            message,
+            cert,
+            dss,
             &rustls::crypto::ring::default_provider().signature_verification_algorithms,
         )
     }
@@ -247,7 +271,8 @@ fn verify_server_certificate(
     ocsp_response: &[u8],
     now: UnixTime,
 ) -> std::result::Result<(), rustls::Error> {
-    let verifier = rustls::client::WebPkiServerVerifier::builder(roots_for(cert)?).build()
+    let verifier = rustls::client::WebPkiServerVerifier::builder(roots_for(cert)?)
+        .build()
         .map_err(|error| rustls::Error::General(error.to_string()))?;
     verifier
         .verify_server_cert(cert, intermediates, server_name, ocsp_response, now)
@@ -259,9 +284,12 @@ fn verify_client_certificate(
     intermediates: &[CertificateDer<'_>],
     now: UnixTime,
 ) -> std::result::Result<(), rustls::Error> {
-    let verifier = rustls::server::WebPkiClientVerifier::builder(roots_for(cert)?).build()
+    let verifier = rustls::server::WebPkiClientVerifier::builder(roots_for(cert)?)
+        .build()
         .map_err(|error| rustls::Error::General(error.to_string()))?;
-    verifier.verify_client_cert(cert, intermediates, now).map(|_| ())
+    verifier
+        .verify_client_cert(cert, intermediates, now)
+        .map(|_| ())
 }
 
 #[cfg(test)]

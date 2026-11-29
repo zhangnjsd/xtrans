@@ -59,14 +59,17 @@ impl SqliteTrustStore {
 
 impl TrustStore for SqliteTrustStore {
     fn get(&self, device_id: &DeviceId) -> Result<Option<TrustedPeer>> {
-        let store = self.store.lock().map_err(|_| storage_error("lock poisoned"))?;
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| storage_error("lock poisoned"))?;
         let connection = store.connection();
         let mut statement = connection
-            .prepare(
-                "SELECT ed_pub, x_pub, name, plat, caps FROM peers WHERE id = ?1",
-            )
+            .prepare("SELECT ed_pub, x_pub, name, plat, caps FROM peers WHERE id = ?1")
             .map_err(storage_error)?;
-        let mut rows = statement.query([device_id.as_slice()]).map_err(storage_error)?;
+        let mut rows = statement
+            .query([device_id.as_slice()])
+            .map_err(storage_error)?;
         let Some(row) = rows.next().map_err(storage_error)? else {
             return Ok(None);
         };

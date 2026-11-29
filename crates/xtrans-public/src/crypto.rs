@@ -1,5 +1,8 @@
 use crate::{Error, Result};
-use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce, aead::{Aead, Payload}};
+use chacha20poly1305::{
+    KeyInit, XChaCha20Poly1305, XNonce,
+    aead::{Aead, Payload},
+};
 use hkdf::Hkdf;
 use rand::{Rng, rng};
 use sha2::Sha256;
@@ -29,7 +32,11 @@ impl RelayCipher {
         info.extend_from_slice(&to);
         let mut key = [0u8; 32];
         hk.expand(&info, &mut key).map_err(|_| Error::Crypto)?;
-        Ok(Self { cipher: XChaCha20Poly1305::new(&key.into()), from, to })
+        Ok(Self {
+            cipher: XChaCha20Poly1305::new(&key.into()),
+            from,
+            to,
+        })
     }
 
     pub fn encrypt(&self, expires_at: u64, plaintext: &[u8]) -> Result<Vec<u8>> {
@@ -38,20 +45,39 @@ impl RelayCipher {
         aad.extend_from_slice(&self.from);
         aad.extend_from_slice(&self.to);
         aad.extend_from_slice(&expires_at.to_be_bytes());
-        let mut result = self.cipher.encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad }).map_err(|_| Error::Crypto)?;
+        let mut result = self
+            .cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| Error::Crypto)?;
         let mut output = nonce.to_vec();
         output.append(&mut result);
         Ok(output)
     }
 
     pub fn decrypt(&self, expires_at: u64, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        if ciphertext.len() < 40 { return Err(Error::Crypto); }
+        if ciphertext.len() < 40 {
+            return Err(Error::Crypto);
+        }
         let (nonce, encrypted) = ciphertext.split_at(24);
         let mut aad = Vec::with_capacity(24);
         aad.extend_from_slice(&self.from);
         aad.extend_from_slice(&self.to);
         aad.extend_from_slice(&expires_at.to_be_bytes());
-        self.cipher.decrypt(XNonce::from_slice(nonce), Payload { msg: encrypted, aad: &aad }).map_err(|_| Error::Crypto)
+        self.cipher
+            .decrypt(
+                XNonce::from_slice(nonce),
+                Payload {
+                    msg: encrypted,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| Error::Crypto)
     }
 }
 

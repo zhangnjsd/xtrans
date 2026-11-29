@@ -1,4 +1,7 @@
-use std::{net::SocketAddr, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{
+    net::SocketAddr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use quinn::{Connection, RecvStream, SendStream};
 use snow::TransportState;
@@ -53,8 +56,22 @@ impl Session {
         let (transport, hash) = noise_handshake(&mut stream, identity, true, peer_id, None).await?;
         let peer_x25519 = public_key_from_noise(&transport)?;
         let sas = short_auth_string(&hash, identity.x25519_public().as_bytes(), &peer_x25519);
-        let session = Self::new(connection, stream, transport, peer_id, peer_certificate.clone());
-        Ok((session, PairingRequest { peer_id, sas, certificate_der: peer_certificate, peer_x25519 }))
+        let session = Self::new(
+            connection,
+            stream,
+            transport,
+            peer_id,
+            peer_certificate.clone(),
+        );
+        Ok((
+            session,
+            PairingRequest {
+                peer_id,
+                sas,
+                certificate_der: peer_certificate,
+                peer_x25519,
+            },
+        ))
     }
 
     pub async fn pair_responder(
@@ -67,11 +84,26 @@ impl Session {
         let peer_id = certificate_device_id(&peer_certificate)?;
         let (send, recv) = connection.accept_bi().await?;
         let mut stream = ControlStream { send, recv };
-        let (transport, hash) = noise_handshake(&mut stream, identity, false, peer_id, None).await?;
+        let (transport, hash) =
+            noise_handshake(&mut stream, identity, false, peer_id, None).await?;
         let peer_x25519 = public_key_from_noise(&transport)?;
         let sas = short_auth_string(&hash, &peer_x25519, identity.x25519_public().as_bytes());
-        let session = Self::new(connection, stream, transport, peer_id, peer_certificate.clone());
-        Ok((session, PairingRequest { peer_id, sas, certificate_der: peer_certificate, peer_x25519 }))
+        let session = Self::new(
+            connection,
+            stream,
+            transport,
+            peer_id,
+            peer_certificate.clone(),
+        );
+        Ok((
+            session,
+            PairingRequest {
+                peer_id,
+                sas,
+                certificate_der: peer_certificate,
+                peer_x25519,
+            },
+        ))
     }
 
     pub async fn reconnect(
@@ -92,7 +124,8 @@ impl Session {
         }
         let (send, recv) = connection.open_bi().await?;
         let mut stream = ControlStream { send, recv };
-        let (transport, _) = noise_handshake(&mut stream, identity, true, peer_id, Some(peer_x25519)).await?;
+        let (transport, _) =
+            noise_handshake(&mut stream, identity, true, peer_id, Some(peer_x25519)).await?;
         let mut session = Self::new(connection, stream, transport, peer_id, actual_certificate);
         session.exchange_hello(identity).await?;
         Ok(session)
@@ -114,7 +147,8 @@ impl Session {
         }
         let (send, recv) = connection.accept_bi().await?;
         let mut stream = ControlStream { send, recv };
-        let (transport, _) = noise_handshake(&mut stream, identity, false, peer_id, Some(peer_x25519)).await?;
+        let (transport, _) =
+            noise_handshake(&mut stream, identity, false, peer_id, Some(peer_x25519)).await?;
         let mut session = Self::new(connection, stream, transport, peer_id, actual_certificate);
         session.exchange_hello(identity).await?;
         Ok(session)
@@ -163,7 +197,8 @@ impl Session {
             nonce,
             want: None,
         };
-        self.send_message(Hello::TYPE, &msg::encode(&hello)?).await?;
+        self.send_message(Hello::TYPE, &msg::encode(&hello)?)
+            .await?;
         let response = loop {
             let frame = self.recv_frame().await?;
             match frame.message_type {
@@ -180,7 +215,8 @@ impl Session {
                         nonce: rand::random(),
                         echo_nonce: response.nonce,
                     };
-                    self.send_message(HelloAck::TYPE, &msg::encode(&ack)?).await?;
+                    self.send_message(HelloAck::TYPE, &msg::encode(&ack)?)
+                        .await?;
                     break response;
                 }
                 HelloAck::TYPE => {
@@ -217,7 +253,9 @@ impl Session {
 
     pub async fn send_message(&mut self, message_type: u8, body: &[u8]) -> Result<()> {
         if body.len() > MAX_FRAME_LAN {
-            return Err(Error::Protocol(xtrans_proto::error::ProtocolError::FrameTooLarge(body.len())));
+            return Err(Error::Protocol(
+                xtrans_proto::error::ProtocolError::FrameTooLarge(body.len()),
+            ));
         }
         let frame = Frame::new(message_type, body.to_vec()).encode()?;
         let mut offset = 0;
@@ -251,7 +289,9 @@ impl Session {
             }
             frame.extend_from_slice(&payload[CHUNK_HEADER..]);
             if frame.len() > MAX_FRAME_LAN + 5 {
-                return Err(Error::Protocol(xtrans_proto::error::ProtocolError::FrameTooLarge(frame.len())));
+                return Err(Error::Protocol(
+                    xtrans_proto::error::ProtocolError::FrameTooLarge(frame.len()),
+                ));
             }
             if payload[2] == 1 {
                 return Frame::decode(&frame, MAX_FRAME_LAN).map_err(Into::into);
@@ -265,7 +305,14 @@ impl Session {
     pub async fn ping(&mut self) -> Result<u64> {
         let request = rand::random();
         let timestamp = now_millis();
-        self.send_message(Ping::TYPE, &msg::encode(&Ping { req: request, ts: timestamp })?).await?;
+        self.send_message(
+            Ping::TYPE,
+            &msg::encode(&Ping {
+                req: request,
+                ts: timestamp,
+            })?,
+        )
+        .await?;
         loop {
             let frame = self.recv_frame().await?;
             if frame.message_type == Pong::TYPE {
@@ -281,7 +328,14 @@ impl Session {
         let frame = self.recv_frame().await?;
         if frame.message_type == Ping::TYPE {
             let ping: Ping = msg::decode(&frame.body)?;
-            self.send_message(Pong::TYPE, &msg::encode(&Pong { req: ping.req, ts: ping.ts })?).await?;
+            self.send_message(
+                Pong::TYPE,
+                &msg::encode(&Pong {
+                    req: ping.req,
+                    ts: ping.ts,
+                })?,
+            )
+            .await?;
         }
         Ok(frame)
     }
@@ -342,18 +396,30 @@ async fn noise_handshake(
     remote_x: Option<&[u8; 32]>,
 ) -> Result<(TransportState, Vec<u8>)> {
     let local_id = identity.device_id();
-    let (initiator_id, responder_id) = if initiator { (local_id, remote_id) } else { (remote_id, local_id) };
+    let (initiator_id, responder_id) = if initiator {
+        (local_id, remote_id)
+    } else {
+        (remote_id, local_id)
+    };
     let mut prologue = b"xtrans/1\x02".to_vec();
     prologue.extend_from_slice(&initiator_id);
     prologue.extend_from_slice(&responder_id);
-    let pattern = if remote_x.is_some() { "Noise_KK_25519_ChaChaPoly_BLAKE2s" } else { "Noise_XX_25519_ChaChaPoly_BLAKE2s" };
+    let pattern = if remote_x.is_some() {
+        "Noise_KK_25519_ChaChaPoly_BLAKE2s"
+    } else {
+        "Noise_XX_25519_ChaChaPoly_BLAKE2s"
+    };
     let mut builder = snow::Builder::new(pattern.parse()?)
         .local_private_key(identity.x25519_secret().as_bytes())?
         .prologue(&prologue)?;
     if let Some(remote_x) = remote_x {
         builder = builder.remote_public_key(remote_x)?;
     }
-    let mut state = if initiator { builder.build_initiator()? } else { builder.build_responder()? };
+    let mut state = if initiator {
+        builder.build_initiator()?
+    } else {
+        builder.build_responder()?
+    };
     let mut input = vec![0; NOISE_MAX];
     let mut output = vec![0; NOISE_MAX];
     while !state.is_handshake_finished() {
@@ -395,15 +461,26 @@ pub fn certificate_ed25519(certificate_der: &[u8]) -> Result<[u8; 32]> {
 }
 
 pub fn certificate_device_id(certificate_der: &[u8]) -> Result<[u8; 8]> {
-    Ok(blake3::hash(&certificate_ed25519(certificate_der)?).as_bytes()[..8]
-        .try_into().expect("eight bytes"))
+    Ok(
+        blake3::hash(&certificate_ed25519(certificate_der)?).as_bytes()[..8]
+            .try_into()
+            .expect("eight bytes"),
+    )
 }
 
 fn peer_certificate(connection: &Connection) -> Result<Vec<u8>> {
     connection
         .peer_identity()
-        .and_then(|identity| identity.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok())
-        .and_then(|certificates| certificates.first().map(|certificate| certificate.as_ref().to_vec()))
+        .and_then(|identity| {
+            identity
+                .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+                .ok()
+        })
+        .and_then(|certificates| {
+            certificates
+                .first()
+                .map(|certificate| certificate.as_ref().to_vec())
+        })
         .ok_or(Error::MissingPeerCertificate)
 }
 
@@ -427,7 +504,10 @@ fn current_platform() -> xtrans_proto::msg::Platform {
 }
 
 fn now_millis() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 #[cfg(test)]

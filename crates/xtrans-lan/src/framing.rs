@@ -3,10 +3,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_WIRE_MESSAGE: usize = 65_535;
 
-pub async fn read_message<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    max_len: usize,
-) -> Result<Vec<u8>> {
+pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R, max_len: usize) -> Result<Vec<u8>> {
     let mut header = [0_u8; 4];
     match reader.read_exact(&mut header).await {
         Ok(_) => {}
@@ -36,8 +33,11 @@ pub async fn write_message<W: AsyncWrite + Unpin>(
             xtrans_proto::error::ProtocolError::FrameTooLarge(bytes.len()),
         ));
     }
-    let len = u32::try_from(bytes.len())
-        .map_err(|_| LanError::Protocol(xtrans_proto::error::ProtocolError::FrameTooLarge(bytes.len())))?;
+    let len = u32::try_from(bytes.len()).map_err(|_| {
+        LanError::Protocol(xtrans_proto::error::ProtocolError::FrameTooLarge(
+            bytes.len(),
+        ))
+    })?;
     writer.write_all(&len.to_be_bytes()).await?;
     writer.write_all(bytes).await?;
     writer.flush().await?;

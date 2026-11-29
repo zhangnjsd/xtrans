@@ -1,5 +1,9 @@
 use crate::{Database, Notification, TokenAuth};
-use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex as StdMutex}};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex as StdMutex},
+};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
@@ -52,7 +56,9 @@ pub struct AppState {
 
 impl std::fmt::Debug for AppState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AppState").field("config", &self.config).finish_non_exhaustive()
+        f.debug_struct("AppState")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
     }
 }
 
@@ -75,7 +81,13 @@ impl AppState {
 
     pub fn subscribe(&self, device: String) -> mpsc::UnboundedReceiver<Notification> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.inner.lock().expect("state mutex").clients.entry(device).or_default().push(tx);
+        self.inner
+            .lock()
+            .expect("state mutex")
+            .clients
+            .entry(device)
+            .or_default()
+            .push(tx);
         rx
     }
 
@@ -89,24 +101,40 @@ impl AppState {
     }
 
     pub fn disconnect(&self, device: &str) {
-        self.inner.lock().expect("state mutex").clients.remove(device);
+        self.inner
+            .lock()
+            .expect("state mutex")
+            .clients
+            .remove(device);
     }
 
-    pub fn rendezvous_create(&self, code: String, slot: String, expires_at: i64) -> Result<(&'static str, String), crate::Error> {
+    pub fn rendezvous_create(
+        &self,
+        code: String,
+        slot: String,
+        expires_at: i64,
+    ) -> Result<(&'static str, String), crate::Error> {
         let mut inner = self.inner.lock().expect("state mutex");
-        inner.slots.retain(|_, r| r.expires_at > chrono::Utc::now().timestamp());
+        inner
+            .slots
+            .retain(|_, r| r.expires_at > chrono::Utc::now().timestamp());
         if let Some(existing) = inner.codes.get(&code).cloned()
-            && inner.slots.contains_key(&existing)
+            && let Some(r) = inner.slots.get_mut(&existing)
+            && !r.joined
         {
-            if let Some(r) = inner.slots.get_mut(&existing) {
-                if !r.joined {
-                    r.joined = true;
-                    return Ok(("joined", existing));
-                }
-            }
+            r.joined = true;
+            return Ok(("joined", existing));
+        }
+        if inner.codes.contains_key(&code) {
             return Err(crate::Error::Expired);
         }
-        inner.slots.insert(slot.clone(), Rendezvous { expires_at, ..Rendezvous::default() });
+        inner.slots.insert(
+            slot.clone(),
+            Rendezvous {
+                expires_at,
+                ..Rendezvous::default()
+            },
+        );
         inner.codes.insert(code, slot.clone());
         Ok(("wait", slot))
     }
@@ -118,14 +146,20 @@ impl AppState {
             return Err(crate::Error::Expired);
         }
         if bytes.len() > 4096 {
-            return Err(crate::Error::BadRequest("rendezvous message exceeds 4 KiB".into()));
+            return Err(crate::Error::BadRequest(
+                "rendezvous message exceeds 4 KiB".into(),
+            ));
         }
         r.messages.push(bytes);
         r.writers += 1;
         Ok(())
     }
 
-    pub fn rendezvous_get(&self, slot: &str, since: usize) -> Result<(Vec<Vec<u8>>, usize), crate::Error> {
+    pub fn rendezvous_get(
+        &self,
+        slot: &str,
+        since: usize,
+    ) -> Result<(Vec<Vec<u8>>, usize), crate::Error> {
         let inner = self.inner.lock().expect("state mutex");
         let r = inner.slots.get(slot).ok_or(crate::Error::NotFound)?;
         if r.expires_at <= chrono::Utc::now().timestamp() {

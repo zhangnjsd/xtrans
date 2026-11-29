@@ -14,7 +14,12 @@ impl Backoff {
     pub fn new(initial: Duration, maximum: Duration) -> Self {
         assert!(!initial.is_zero());
         assert!(maximum >= initial);
-        Self { initial, maximum, current: initial, attempts: 0 }
+        Self {
+            initial,
+            maximum,
+            current: initial,
+            attempts: 0,
+        }
     }
 
     pub fn next_delay(&mut self) -> Duration {
@@ -25,7 +30,9 @@ impl Backoff {
         Duration::from_millis(rng().random_range(0..=upper))
     }
 
-    pub fn attempts(&self) -> u32 { self.attempts }
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
 
     pub fn reset(&mut self) {
         self.current = self.initial;
@@ -34,7 +41,9 @@ impl Backoff {
 }
 
 impl Default for Backoff {
-    fn default() -> Self { Self::new(Duration::from_secs(1), Duration::from_secs(60)) }
+    fn default() -> Self {
+        Self::new(Duration::from_secs(1), Duration::from_secs(60))
+    }
 }
 
 #[cfg(test)]

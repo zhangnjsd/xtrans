@@ -20,6 +20,7 @@ tracing = "0.1.44"
 whoami = "1.6.1"
 x509-parser = "0.18.0"
 xtrans-core = { path = "../xtrans-core" }
+xtrans-engine = { path = "../xtrans-engine" }
 xtrans-proto = { path = "../xtrans-proto" }
 
 [dev-dependencies]

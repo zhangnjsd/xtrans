@@ -7,7 +7,7 @@ use xtrans_proto::{consts::Caps, msg::Platform};
 use crate::{
     discovery::{DiscoveredPeer, Discovery},
     error::Result,
-    session::{certificate_device_id, PairingRequest, Session},
+    session::{PairingRequest, Session, certificate_device_id},
     trust::{TrustStore, TrustedPeer},
 };
 
@@ -32,7 +32,12 @@ impl<S: TrustStore> LanService<S> {
     pub fn bind_loopback(identity: Arc<Identity>, trust: S) -> Result<Self> {
         let server = crate::quic::server_config(&identity)?;
         let (endpoint, _) = crate::quic::endpoint_on(&identity, Some(server), "127.0.0.1")?;
-        Ok(Self { identity, endpoint, discovery: Discovery::new()?, trust })
+        Ok(Self {
+            identity,
+            endpoint,
+            discovery: Discovery::new()?,
+            trust,
+        })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -47,7 +52,12 @@ impl<S: TrustStore> LanService<S> {
         &self.identity
     }
 
-    pub fn start_discovery(&mut self, name: &str, platform: Platform, capabilities: Caps) -> Result<()> {
+    pub fn start_discovery(
+        &mut self,
+        name: &str,
+        platform: Platform,
+        capabilities: Caps,
+    ) -> Result<()> {
         self.discovery.advertise(
             &self.identity,
             name,
@@ -115,7 +125,11 @@ impl<S: TrustStore> LanService<S> {
         let connection = incoming.await?;
         let certificate = connection
             .peer_identity()
-            .and_then(|identity| identity.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok())
+            .and_then(|identity| {
+                identity
+                    .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+                    .ok()
+            })
             .and_then(|certificates| certificates.first().cloned())
             .ok_or(crate::Error::MissingPeerCertificate)?;
         let id = certificate_device_id(&certificate)?;
