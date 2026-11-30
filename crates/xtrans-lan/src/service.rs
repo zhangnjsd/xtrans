@@ -7,9 +7,17 @@ use xtrans_proto::{consts::Caps, msg::Platform};
 use crate::{
     discovery::{DiscoveredPeer, Discovery},
     error::Result,
-    session::{PairingRequest, Session, certificate_device_id},
+    session::{HelloProfile, PairingRequest, Session, certificate_device_id},
     trust::{TrustStore, TrustedPeer},
 };
+
+/// How an incoming connection was classified by the trust store.
+pub enum Incoming {
+    /// A known device completed the `Noise_KK` handshake and `HELLO` exchange.
+    Trusted(Session),
+    /// An unknown device completed `Noise_XX`; the user must confirm the SAS.
+    Untrusted(Session, PairingRequest),
+}
 
 pub struct LanService<S: TrustStore> {
     identity: Arc<Identity>,
@@ -58,13 +66,9 @@ impl<S: TrustStore> LanService<S> {
         platform: Platform,
         capabilities: Caps,
     ) -> Result<()> {
-        self.discovery.advertise(
-            &self.identity,
-            name,
-            platform,
-            capabilities,
-            self.local_addr()?.port(),
-        )?;
+        let port = self.local_addr()?.port();
+        self.discovery
+            .advertise(&self.identity, name, platform, capabilities, port)?;
         self.discovery.browse()
     }
 
@@ -108,20 +112,59 @@ impl<S: TrustStore> LanService<S> {
     }
 
     pub async fn reconnect(&self, peer_id: [u8; 8], remote: SocketAddr) -> Result<Session> {
+        self.reconnect_as(peer_id, remote, &HelloProfile::detect(whoami::devicename()))
+            .await
+    }
+
+    pub async fn reconnect_as(
+        &self,
+        peer_id: [u8; 8],
+        remote: SocketAddr,
+        profile: &HelloProfile,
+    ) -> Result<Session> {
         let peer = self.trust.get(&peer_id)?.ok_or(crate::Error::Untrusted)?;
-        Session::reconnect(
+        Session::reconnect_as(
             &self.endpoint,
             &self.identity,
             remote,
             peer.device_id,
             &peer.x25519,
             &peer.ed25519,
+            profile,
         )
         .await
     }
 
+    /// Discovery handle that can be driven independently of the endpoint.
+    /// Hands off the mDNS loop so the endpoint half can be shared behind an `Arc`.
+    pub fn into_parts(self) -> Result<(Arc<Self>, Discovery)> {
+        let discovery = self.discovery;
+        let service = Self {
+            identity: self.identity,
+            endpoint: self.endpoint,
+            discovery: Discovery::new()?,
+            trust: self.trust,
+        };
+        Ok((Arc::new(service), discovery))
+    }
+
     pub async fn accept_reconnect(&self) -> Result<Session> {
         let incoming = self.endpoint.accept().await.ok_or(crate::Error::Closed)?;
+        match self
+            .accept_connection(incoming, &HelloProfile::detect(whoami::devicename()))
+            .await?
+        {
+            Incoming::Trusted(session) => Ok(session),
+            Incoming::Untrusted(_, _) => Err(crate::Error::Untrusted),
+        }
+    }
+
+    /// Classifies one incoming QUIC connection against the trust store.
+    pub async fn accept_connection(
+        &self,
+        incoming: quinn::Incoming,
+        profile: &HelloProfile,
+    ) -> Result<Incoming> {
         let connection = incoming.await?;
         let certificate = connection
             .peer_identity()
@@ -130,17 +173,28 @@ impl<S: TrustStore> LanService<S> {
                     .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
                     .ok()
             })
-            .and_then(|certificates| certificates.first().cloned())
+            .and_then(|certificates| {
+                certificates
+                    .first()
+                    .map(|certificate| certificate.as_ref().to_vec())
+            })
             .ok_or(crate::Error::MissingPeerCertificate)?;
         let id = certificate_device_id(&certificate)?;
-        let peer = self.trust.get(&id)?.ok_or(crate::Error::Untrusted)?;
-        Session::accept_reconnect_on_connection(
+        let Some(peer) = self.trust.get(&id)? else {
+            let (session, request) =
+                Session::pair_responder_on_connection(&self.identity, connection, certificate, id)
+                    .await?;
+            return Ok(Incoming::Untrusted(session, request));
+        };
+        let session = Session::accept_reconnect_on_connection(
             &self.identity,
             connection,
             id,
             &peer.x25519,
             &peer.ed25519,
+            profile,
         )
-        .await
+        .await?;
+        Ok(Incoming::Trusted(session))
     }
 }

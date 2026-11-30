@@ -101,18 +101,19 @@ async fn upload(
         .checked_add(ttl as i64)
         .ok_or_else(|| Error::BadRequest("invalid TTL".into()))?;
     let id = id();
-    let notification = Notification {
-        id: id.clone(),
-        from: from.into(),
-        to: to.into(),
-        size,
-        kind,
-        expires_at,
-    };
     let recipient = if state.auth.enabled() {
         to.to_owned()
     } else {
         format!("device:{}", to)
+    };
+    let notification = Notification {
+        id: id.clone(),
+        from: from.into(),
+        // `to` is the routing key: mailbox subscriptions are keyed by the same value.
+        to: recipient.clone(),
+        size,
+        kind,
+        expires_at,
     };
     state.db.insert_blob(
         NewBlob {

@@ -1,11 +1,24 @@
+mod ble;
 mod ipc;
+mod net;
+mod notify;
+mod picker;
+mod relay;
+mod rendezvous;
 mod tray;
 
 use clap::Parser;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use xtrans_core::{identity::Identity, store::Store};
+use xtrans_lan::Platform;
+use xtrans_lan::{SqliteTrustStore, TrustStore};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -31,7 +44,7 @@ struct Cli {
     print_config: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct Config {
     device_name: String,
@@ -88,6 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let mut config: Config = confy::load_path(data_dir.join("config.toml"))?;
+    let device_id = identity.display_id().to_string();
     if cli.relay.is_some() {
         config.relay_url = cli.relay;
     }
@@ -95,7 +109,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         print!("{}", toml::to_string_pretty(&config)?);
         return Ok(());
     }
-    let initial_snapshot = snapshot(&config, &identity, &store)?;
+    let clipboard = if config.clipboard_enabled {
+        match xtrans_clip::DesktopClipboard::new() {
+            Ok(clipboard) => Some(Arc::new(tokio::sync::Mutex::new(clipboard))),
+            Err(error) => {
+                tracing::warn!(%error, "desktop clipboard unavailable; clipboard sync disabled");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let trust = Arc::new(SqliteTrustStore::open(data_dir.join("trust.db"))?);
+    let initial_snapshot = snapshot(&config, &device_id, &store, &*trust, &Live::default())?;
     let (command_tx, mut command_rx) = tokio::sync::mpsc::channel(64);
     let (service, _) = ipc::IpcService::new(initial_snapshot, command_tx);
     let socket_path = ipc::socket_path();
@@ -103,6 +129,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(async move {
         let _ = ipc::serve(&socket_path, socket_service).await;
     });
+    let (net_tx, net_rx) = tokio::sync::mpsc::channel(64);
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    {
+        let identity = Arc::new(identity);
+        let trust = trust.clone();
+        let clipboard = clipboard.clone();
+        let config = config.clone();
+        let event_tx = event_tx.clone();
+        tokio::spawn(async move {
+            if let Err(error) = net::run(
+                identity,
+                trust,
+                net::NetConfig {
+                    routing_lock: config.routing_lock.clone(),
+                    routing_hysteresis: config.routing_hysteresis,
+                    device_name: config.device_name,
+                    transfer_dir: config.transfer_dir,
+                    auto_accept: config.auto_accept,
+                    clipboard,
+                    relay_url: config.relay_url.clone(),
+                },
+                event_tx,
+                net_rx,
+                shutdown_rx,
+            )
+            .await
+            {
+                tracing::error!(%error, "network task exited");
+            }
+        });
+    }
+    let mut live = Live::default();
+    let mut clip_engine = xtrans_engine::Engine::new();
+    let mut clip_poll = tokio::time::interval(Duration::from_millis(500));
+    clip_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     if !cli.headless {
         let tray_service = service.clone();
         tokio::spawn(async move {
@@ -111,10 +173,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-    tracing::info!(device_id = %identity.display_id(), "xtransd started");
+    tracing::info!(device_id = %device_id, "xtransd started");
     loop {
+        let online: Vec<[u8; 8]> = live.online.keys().copied().collect();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
+            _ = clip_poll.tick() => {
+                if config.clipboard_enabled
+                    && let Some(push) = poll_clipboard(&mut clip_engine, &clipboard).await
+                {
+                    for peer in &online {
+                        let _ = net_tx.send(net::Command::Peer(*peer, net::Outbox::Clip(push.clone()))).await;
+                    }
+                }
+            }
+            Some(event) = event_rx.recv() => {
+                if let Some(peer) = apply_event(&mut live, &store, event)? {
+                    resume_outbound(&net_tx, &store, peer);
+                }
+            }
             command = command_rx.recv() => match command {
                 Some(ipc::IpcCommand::UpdateSettings { settings }) => {
                     if let Some(enabled) = settings.clipboard_enabled { config.clipboard_enabled = enabled; }
@@ -125,44 +202,206 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         config.routing_lock = (lock != "auto").then_some(lock);
                     }
                     confy::store_path(data_dir.join("config.toml"), &config)?;
+                    push_runtime_settings(&net_tx, &config).await;
                 }
-                Some(ipc::IpcCommand::SendFiles { paths, .. }) => {
-                    tracing::info!(count = paths.len(), "file send queued for selected peer");
+                Some(ipc::IpcCommand::ReloadConfig) => {
+                    match confy::load_path::<Config>(data_dir.join("config.toml")) {
+                        Ok(loaded) => {
+                            config = loaded;
+                            push_runtime_settings(&net_tx, &config).await;
+                            live.notice = format!("Configuration reloaded from {}", data_dir.join("config.toml").display());
+                        }
+                        Err(error) => live.notice = format!("Configuration could not be reloaded: {error}"),
+                    }
+                }
+                Some(ipc::IpcCommand::PickFiles { peer_id }) => {
+                    match decode_id(&peer_id).filter(|id| live.online.contains_key(id)) {
+                        Some(id) => {
+                            let peer_name =
+                                live.online.get(&id).map(|(name, _)| name.clone()).unwrap_or_default();
+                            tokio::spawn({
+                                let net_tx = net_tx.clone();
+                                let peer_name = peer_name.clone();
+                                async move {
+                                    match picker::pick_files(&format!("Send files to {peer_name}")).await {
+                                        Some(paths) => {
+                                            let _ = net_tx.send(net::Command::Peer(id, net::Outbox::SendFiles(paths))).await;
+                                        }
+                                        None => tracing::info!(peer = %peer_name, "file selection cancelled or no dialog available"),
+                                    }
+                                }
+                            });
+                        }
+                        None => tracing::warn!(%peer_id, "file selection requested for a peer that is not online"),
+                    }
+                }
+                Some(ipc::IpcCommand::SendFiles { peer_id, paths }) => {
+                    // Trusted peers may be offline; the network layer then tries the relay.
+                    let trusted = matches!(
+                        decode_id(&peer_id).map(|id| trust.get(&id)),
+                        Some(Ok(Some(_)))
+                    );
+                    match decode_id(&peer_id) {
+                        Some(id) if trusted => {
+                            let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+                            let _ = net_tx.send(net::Command::Peer(id, net::Outbox::SendFiles(paths))).await;
+                        }
+                                    _ => tracing::warn!(%peer_id, "send requested for an untrusted peer"),
+                    }
+                }
+                Some(ipc::IpcCommand::PairDecision { peer_id, accept }) => {
+                    match decode_id(&peer_id) {
+                        Some(id) => {
+                            let _ = net_tx.send(net::Command::PairDecision { peer_id: id, accept }).await;
+                            // The tray no longer shows a request once it has been answered.
+                            if live.pairing.as_ref().is_some_and(|request| request.peer_id == peer_id) {
+                                live.pairing = None;
+                            }
+                        }
+                        None => tracing::warn!(%peer_id, "invalid peer id in pairing decision"),
+                    }
+                }
+                Some(ipc::IpcCommand::SendClipboard { text, peer_id }) => {
+                    if let Some(push) = make_text_push(&mut clip_engine, &text) {
+                        let targets: Vec<[u8; 8]> = match peer_id.as_deref().and_then(decode_id) {
+                            Some(peer) => vec![peer],
+                            None => live.online.keys().copied().collect(),
+                        };
+                        for peer in targets {
+                            let _ = net_tx.send(net::Command::Peer(peer, net::Outbox::Clip(push.clone()))).await;
+                        }
+                    }
+                }
+                Some(ipc::IpcCommand::Pair { address }) => {
+                    match address.parse() {
+                        Ok(addr) => {
+                            let _ = net_tx.send(net::Command::Pair(addr)).await;
+                        }
+                        Err(_) => tracing::warn!(%address, "invalid pairing address"),
+                    }
+                }
+                Some(ipc::IpcCommand::Connect { address, peer_id }) => {
+                    match address.parse() {
+                        Ok(addr) => {
+                            let _ = net_tx
+                                .send(net::Command::Connect {
+                                    addr,
+                                    peer_id: peer_id.as_deref().and_then(decode_id),
+                                })
+                                .await;
+                        }
+                        Err(_) => tracing::warn!(%address, "invalid connect address"),
+                    }
+                }
+                Some(ipc::IpcCommand::TransferDecision { transfer_id, accept }) => {
+                    let decision = live.pending_transfer.take().filter(|(_, pending)| pending.tid == transfer_id);
+                    match decision {
+                        Some((peer, _)) => {
+                            let tid = transfer_id.parse().unwrap_or(0);
+                        let _ = net_tx.send(net::Command::Peer(peer, net::Outbox::TransferDecision { tid, accept })).await;
+                        }
+                        None => tracing::warn!(%transfer_id, "decision for an unknown transfer"),
+                    }
                 }
                 Some(ipc::IpcCommand::ExportDiagnostics) => {
                     let path = data_dir.join("diagnostics.json");
                     fs::write(&path, serde_json::to_vec_pretty(&service.snapshot().await)?)?;
                     tracing::info!(path = %path.display(), "diagnostics exported without keys or file contents");
                 }
+                Some(ipc::IpcCommand::PairWithCode { code }) => {
+                    let relay_url = match config.relay_url.clone() {
+                        Some(url) => url,
+                        None => {
+                            tracing::warn!("pair with code needs a relay URL");
+                            live.notice = "Set a relay URL before pairing with a code".into();
+                            continue;
+                        }
+                    };
+                    tokio::spawn({
+                        let net_tx = net_tx.clone();
+                        async move {
+                            let code = match code {
+                                Some(code) => code,
+                                None => match picker::ask_text(
+                                    "Pair with a code",
+                                    "Enter the six-character code shown on the other device:",
+                                )
+                                .await
+                                {
+                                    Some(answer) => answer,
+                                    None => return,
+                                },
+                            };
+                            let code = code.trim().to_ascii_uppercase();
+                            if code.len() != 6 {
+                                tracing::warn!(%code, "rendezvous code must have six characters");
+                                return;
+                            }
+                            let _ = net_tx
+                                .send(net::Command::RendezvousPair { relay_url, code })
+                                .await;
+                        }
+                    });
+                }
+                Some(ipc::IpcCommand::PairDevice) => {
+                    tokio::spawn({
+                        let net_tx = net_tx.clone();
+                        async move {
+                            let Some(answer) = picker::ask_text(
+                                "Pair with a device",
+                                "Enter the address shown on the other device (host:port):",
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            match answer.trim().parse() {
+                                Ok(addr) => {
+                                    let _ = net_tx.send(net::Command::Pair(addr)).await;
+                                }
+                                Err(_) => tracing::warn!(%answer, "invalid pairing address entered"),
+                            }
+                        }
+                    });
+                }
                 Some(ipc::IpcCommand::Quit) | None => break,
-                Some(_) => {}
             }
         }
-        service.publish(snapshot(&config, &identity, &store)?).await;
+        service
+            .publish(snapshot(&config, &device_id, &store, &*trust, &live)?)
+            .await;
     }
+    shutdown_tx.send_replace(true);
     tracing::info!("xtransd stopped");
     Ok(())
 }
 
 fn snapshot(
     config: &Config,
-    identity: &Identity,
+    device_id: &str,
     store: &Store,
+    trust: &dyn TrustStore,
+    live: &Live,
 ) -> Result<ipc::UiSnapshot, Box<dyn std::error::Error>> {
-    let peers = store
-        .peers()?
+    // The trust store is the source of truth for paired devices.
+    let peers = trust
+        .all()?
         .into_iter()
-        .map(|peer| ipc::Peer {
-            id: hex(&peer.id),
-            name: peer.name,
-            platform: peer.platform.to_string(),
-            online: false,
-            trusted: true,
-            transport: None,
-            signal: None,
+        .map(|trusted| {
+            let id = trusted.device_id;
+            let online = live.online.get(&id);
+            ipc::Peer {
+                id: hex(&id),
+                name: trusted.name,
+                platform: platform_name(trusted.platform as i64).into(),
+                online: online.is_some(),
+                trusted: true,
+                transport: online.map(|(_, transports)| transports.join("+")),
+                signal: None,
+            }
         })
         .collect();
-    let transfers = store
+    let stored: Vec<ipc::Transfer> = store
         .transfers(50)?
         .into_iter()
         .map(|transfer| ipc::Transfer {
@@ -171,25 +410,41 @@ fn snapshot(
             name: transfer.name,
             size: transfer.size as u64,
             bytes_done: transfer.bytes_done as u64,
-            state: transfer.state.to_string(),
+            state: state_name(transfer.state).into(),
             incoming: transfer.direction == 1,
             transport: Some(transfer.transport),
+            path: None,
         })
         .collect();
-    let history = store
+    let transfers: Vec<ipc::Transfer> = live
+        .transfers
+        .iter()
+        .cloned()
+        .chain(
+            stored
+                .into_iter()
+                .filter(|stored| !live.transfers.iter().any(|live| live.id == stored.id)),
+        )
+        .collect();
+    let history: Vec<ipc::HistoryItem> = store
         .items(50)?
         .into_iter()
         .map(|item| ipc::HistoryItem {
             id: hex(&item.id),
             peer_id: hex(&item.origin),
             preview: item.preview,
-            kind: item.kind.to_string(),
+            kind: match item.kind {
+                1 => "text".into(),
+                2 => "image".into(),
+                _ => "file".into(),
+            },
             timestamp_ms: (item.timestamp * 1000) as u64,
             incoming: true,
+            sha256: hex(&item.sha256),
         })
         .collect();
     Ok(ipc::UiSnapshot {
-        device_id: identity.display_id().to_string(),
+        device_id: device_id.to_string(),
         device_name: config.device_name.clone(),
         daemon_running: true,
         clipboard_enabled: config.clipboard_enabled,
@@ -197,12 +452,452 @@ fn snapshot(
         receive_dir: config.transfer_dir.display().to_string(),
         relay_url: config.relay_url.clone(),
         transport_lock: config.routing_lock.clone().unwrap_or_else(|| "auto".into()),
-        diagnostics: String::new(),
+        diagnostics: live.notice.clone(),
         peers,
         transfers,
         history,
-        pairing: None,
+        pairing: live.pairing.clone(),
+        listen: live.listen.clone(),
+        pending_transfer: live
+            .pending_transfer
+            .as_ref()
+            .map(|(_, pending)| pending.clone()),
+        routing_decisions: store
+            .routing_decisions(10)?
+            .into_iter()
+            .map(|record| ipc::RoutingDecision {
+                timestamp_ms: record.timestamp.max(0) as u64,
+                chosen: record.chosen,
+                rule: record.rule.trim_matches('"').to_ascii_lowercase(),
+                candidates: describe_candidates(&record.candidates),
+            })
+            .collect(),
     })
+}
+
+/// `transport: reason (score)` per candidate; scores are shown in whole points.
+fn describe_candidates(candidates: &str) -> Vec<String> {
+    let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(candidates) else {
+        return Vec::new();
+    };
+    parsed
+        .iter()
+        .filter_map(|entry| {
+            let transport = entry.get("transport")?.as_str()?.to_string();
+            let reason = entry
+                .get("reason")
+                .and_then(|reason| reason.get("status"))
+                .and_then(|status| status.as_str())
+                .unwrap_or("?")
+                .to_ascii_lowercase();
+            let score = entry
+                .get("score")
+                .and_then(|score| score.as_u64())
+                .map(|hundredths| format!(" {} points", hundredths / 100))
+                .unwrap_or_default();
+            Some(format!("{transport}: {reason}{score}"))
+        })
+        .collect()
+}
+
+/// Peer and transfer state that changes while the daemon runs.
+#[derive(Default)]
+struct Live {
+    /// Online peers: name plus every transport with a live session.
+    online: std::collections::HashMap<[u8; 8], (String, Vec<&'static str>)>,
+    pairing: Option<ipc::PairingRequest>,
+    pending_transfer: Option<([u8; 8], ipc::PendingTransfer)>,
+    history: Vec<ipc::HistoryItem>,
+    transfers: Vec<ipc::Transfer>,
+    listen: Vec<String>,
+    /// Last user-facing notice, shown in the tray diagnostics menu.
+    notice: String,
+}
+
+/// Store state codes for transfers.
+const STATE_OFFERED: i64 = 0;
+const STATE_DECLINED: i64 = 2;
+const STATE_DONE: i64 = 3;
+
+fn decode_id(text: &str) -> Option<[u8; 8]> {
+    let bytes: Vec<u8> = (0..text.len())
+        .step_by(2)
+        .map(|offset| u8::from_str_radix(&text[offset..offset + 2], 16).ok())
+        .collect::<Option<_>>()?;
+    bytes.try_into().ok()
+}
+
+/// Polls the desktop clipboard once; returns a push when the content changed.
+async fn poll_clipboard(
+    engine: &mut xtrans_engine::Engine,
+    clipboard: &Option<Arc<tokio::sync::Mutex<xtrans_clip::DesktopClipboard>>>,
+) -> Option<xtrans_proto::msg::ClipPush> {
+    let clipboard = clipboard.as_ref()?;
+    let content = {
+        let mut desktop = clipboard.lock().await;
+        match desktop.poll() {
+            Ok(Some(content)) => content,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(%error, "clipboard poll failed");
+                return None;
+            }
+        }
+    };
+    let kind = match content {
+        xtrans_clip::ClipContent::Text(_) => xtrans_proto::msg::ClipKind::Text,
+        xtrans_clip::ClipContent::Png(_) => xtrans_proto::msg::ClipKind::Image,
+    };
+    let (push, action) = engine
+        .clipboard
+        .make_push(
+            rand::random(),
+            kind,
+            content.mime().into(),
+            content.bytes(),
+            now_ms(),
+            rand::random::<u32>() | 1,
+        )
+        .ok()?;
+    matches!(action, xtrans_engine::ClipAction::Applied(_)).then_some(push)
+}
+
+/// Builds an outbound text clipboard push; returns None when the engine rejects it.
+fn make_text_push(
+    engine: &mut xtrans_engine::Engine,
+    text: &str,
+) -> Option<xtrans_proto::msg::ClipPush> {
+    let req = rand::random::<u32>() | 1;
+    let (push, action) = engine
+        .clipboard
+        .make_push(
+            rand::random(),
+            xtrans_proto::msg::ClipKind::Text,
+            "text/plain".into(),
+            text.as_bytes(),
+            now_ms(),
+            req,
+        )
+        .ok()?;
+    matches!(action, xtrans_engine::ClipAction::Applied(_)).then_some(push)
+}
+
+fn platform_name(code: i64) -> &'static str {
+    match Platform::try_from(code as u8) {
+        Ok(Platform::Linux) => "linux",
+        Ok(Platform::Windows) => "windows",
+        Ok(Platform::MacOs) => "macos",
+        Ok(Platform::Android) => "android",
+        Err(_) => "unknown",
+    }
+}
+
+fn state_name(code: i64) -> &'static str {
+    match code {
+        STATE_OFFERED => "offered",
+        STATE_DECLINED => "declined",
+        STATE_DONE => "done",
+        _ => "active",
+    }
+}
+
+fn kind_name(mime: &str) -> &'static str {
+    match mime {
+        m if m.starts_with("text/") => "text",
+        m if m.starts_with("image/") => "image",
+        _ => "file",
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Maps the settings lock string onto a routing transport.
+///
+/// `direct` keeps the router unlocked; relay and BLE are filtered out when
+/// the request is routed.
+fn lock_transport(lock: Option<&str>) -> Option<xtrans_routing::Transport> {
+    lock.filter(|lock| *lock != "direct")
+        .and_then(|lock| lock.parse().ok())
+}
+
+async fn push_runtime_settings(net_tx: &tokio::sync::mpsc::Sender<net::Command>, config: &Config) {
+    let _ = net_tx
+        .send(net::Command::UpdateSettings(net::RuntimeSettings {
+            transfer_dir: config.transfer_dir.clone(),
+            auto_accept: config.auto_accept,
+            relay_url: config.relay_url.clone(),
+            transport_lock: lock_transport(config.routing_lock.as_deref()),
+            direct_only: config.routing_lock.as_deref() == Some("direct"),
+        }))
+        .await;
+}
+
+/// Returns the peer that just came online, if any.
+fn apply_event(
+    live: &mut Live,
+    store: &Store,
+    event: net::NetEvent,
+) -> Result<Option<[u8; 8]>, Box<dyn std::error::Error>> {
+    match event {
+        net::NetEvent::PeerOnline {
+            id,
+            name,
+            platform,
+            capabilities,
+            transport,
+        } => {
+            let entry = live
+                .online
+                .entry(id)
+                .or_insert_with(|| (name.clone(), Vec::new()));
+            entry.0 = name.clone();
+            entry.1.retain(|live| *live != transport);
+            entry.1.push(transport);
+            store.upsert_peer(&xtrans_core::store::PeerRecord {
+                id: id.to_vec(),
+                ed_pub: Vec::new(),
+                x_pub: Vec::new(),
+                name,
+                platform: platform as i64,
+                capabilities: i64::from(capabilities),
+                added_at: now_ms() as i64,
+                last_seen: now_ms() as i64,
+            })?;
+            return Ok(Some(id));
+        }
+        net::NetEvent::PeerOffline { id, transport } => {
+            if let Some(entry) = live.online.get_mut(&id) {
+                entry.1.retain(|live| *live != transport);
+                if entry.1.is_empty() {
+                    live.online.remove(&id);
+                }
+            }
+        }
+        net::NetEvent::PairingFailed { reason } => {
+            tracing::warn!(%reason, "pairing failed");
+            live.notice = reason;
+        }
+        net::NetEvent::Routed(decision) => {
+            let chosen = decision
+                .chosen
+                .map_or_else(|| "none".to_string(), |transport| transport.to_string());
+            let candidates = serde_json::to_string(&decision.candidates).unwrap_or_default();
+            if let Err(error) = store.record_routing(
+                now_ms() as i64,
+                &chosen,
+                &candidates,
+                &format!("{:?}", decision.rule_hit),
+            ) {
+                tracing::debug!(%error, "routing log write failed");
+            }
+        }
+        net::NetEvent::RouteRejected { peer, reason } => {
+            tracing::warn!(peer = %hex(&peer), %reason, "outbound object rejected by routing");
+            live.notice = format!(
+                "Could not send to {}: {reason}",
+                live.online
+                    .get(&peer)
+                    .map_or(hex(&peer), |(name, _)| name.clone())
+            );
+        }
+        net::NetEvent::Listening(addresses) => {
+            live.listen = addresses.iter().map(ToString::to_string).collect()
+        }
+        net::NetEvent::PairingRequested { id, name, sas } => {
+            crate::notify::show(
+                "Pairing request",
+                &format!(
+                    "Compare the code {sas} with {} and confirm in the tray menu",
+                    if name.is_empty() {
+                        "the other device"
+                    } else {
+                        &name
+                    }
+                ),
+            );
+            live.pairing = Some(ipc::PairingRequest {
+                peer_id: hex(&id),
+                peer_name: name,
+                sas,
+            });
+        }
+        net::NetEvent::ClipboardApplied {
+            peer,
+            preview,
+            sha256,
+            mime,
+            len,
+        } => {
+            let digest = hex(&sha256);
+            if live.history.iter().any(|item| item.sha256 == digest) {
+                return Ok(None);
+            }
+            live.history.push(ipc::HistoryItem {
+                id: hex(&sha256[..8]),
+                peer_id: hex(&peer),
+                preview: preview.clone(),
+                kind: kind_name(&mime).into(),
+                timestamp_ms: now_ms(),
+                incoming: true,
+                sha256: digest,
+            });
+            store.record_item(&xtrans_core::store::ItemRecord {
+                id: sha256[..16].to_vec(),
+                kind: match kind_name(&mime) {
+                    "text" => 1,
+                    "image" => 2,
+                    _ => 0,
+                },
+                mime,
+                sha256: sha256.to_vec(),
+                len: len as i64,
+                timestamp: (now_ms() / 1000) as i64,
+                preview,
+                origin: peer.to_vec(),
+                pinned: false,
+            })?;
+        }
+        net::NetEvent::TransferOffered {
+            tid,
+            peer,
+            name,
+            size,
+            needs_decision,
+            source,
+            transport,
+        } => {
+            if needs_decision {
+                live.pending_transfer = Some((
+                    peer,
+                    ipc::PendingTransfer {
+                        tid: tid.to_string(),
+                        peer_id: hex(&peer),
+                        peer_name: live
+                            .online
+                            .get(&peer)
+                            .map(|(name, _)| name.clone())
+                            .unwrap_or_default(),
+                        name: name.clone(),
+                        size,
+                    },
+                ));
+            }
+            live.transfers.insert(
+                0,
+                ipc::Transfer {
+                    id: tid.to_string(),
+                    peer_id: hex(&peer),
+                    name,
+                    size,
+                    bytes_done: 0,
+                    state: "offered".into(),
+                    incoming: needs_decision,
+                    transport: Some(transport.into()),
+                    path: None,
+                },
+            );
+            store.record_transfer(&xtrans_core::store::TransferRecord {
+                tid: tid as i64,
+                peer: peer.to_vec(),
+                name: live.transfers[0].name.clone(),
+                size: size as i64,
+                sha256: Vec::new(),
+                direction: i64::from(needs_decision),
+                state: STATE_OFFERED,
+                bytes_done: 0,
+                updated_at: now_ms() as i64,
+                transport: transport.into(),
+                source: source
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+            })?;
+        }
+        net::NetEvent::TransferProgress { tid, bytes_done } => {
+            if let Some(transfer) = live
+                .transfers
+                .iter_mut()
+                .find(|transfer| transfer.id == tid.to_string())
+            {
+                transfer.bytes_done = bytes_done;
+            }
+        }
+        net::NetEvent::TransferDone {
+            tid,
+            path,
+            rejected,
+        } => {
+            if let Some(transfer) = live
+                .transfers
+                .iter_mut()
+                .find(|transfer| transfer.id == tid.to_string())
+            {
+                transfer.state = if rejected {
+                    "declined".into()
+                } else if path.is_some() {
+                    "done".into()
+                } else {
+                    "sent".into()
+                };
+                transfer.path = path.as_ref().map(|path| path.display().to_string());
+                if !rejected {
+                    transfer.bytes_done = transfer.size;
+                }
+                store.finish_transfer(
+                    tid as i64,
+                    if rejected { STATE_DECLINED } else { STATE_DONE },
+                )?;
+            }
+            if live
+                .pending_transfer
+                .as_ref()
+                .is_some_and(|(_, pending)| pending.tid == tid.to_string())
+            {
+                live.pending_transfer = None;
+            }
+            if let Some(path) = path {
+                crate::notify::show(
+                    "File received",
+                    &format!("{} saved to {}", done_name_of(live, tid), path.display()),
+                );
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn done_name_of(live: &Live, tid: u64) -> String {
+    live.transfers
+        .iter()
+        .find(|transfer| transfer.id == tid.to_string())
+        .map(|transfer| transfer.name.clone())
+        .unwrap_or_default()
+}
+
+/// Re-offers every outbound transfer to `peer` that was interrupted before completion.
+fn resume_outbound(net_tx: &tokio::sync::mpsc::Sender<net::Command>, store: &Store, peer: [u8; 8]) {
+    let pending = store.unfinished_outbound().unwrap_or_default();
+    for record in pending {
+        if record.peer != peer || !Path::new(&record.source).exists() {
+            continue;
+        }
+        tracing::info!(
+            tid = record.tid,
+            peer = %hex(&record.peer),
+            "resuming interrupted outbound transfer"
+        );
+        let _ = net_tx.try_send(net::Command::Peer(
+            peer,
+            net::Outbox::Resume {
+                tid: record.tid as u64,
+                path: PathBuf::from(&record.source),
+            },
+        ));
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -9,7 +9,8 @@ struct Args {
     listen: SocketAddr,
     #[arg(long, default_value = "./xtrans-relay")]
     data_dir: PathBuf,
-    #[arg(long, env = "XTRANS_RELAY_AUTH_REQUIRED", default_value_t = true)]
+    /// `--auth-required <bool>`; `false` disables bearer tokens for self-hosted deployments.
+    #[arg(long, env = "XTRANS_RELAY_AUTH_REQUIRED", default_value_t = true, action = clap::ArgAction::Set)]
     auth_required: bool,
     #[arg(long, env = "XTRANS_RELAY_MAX_BLOB_SIZE", default_value_t = 2 * 1024 * 1024 * 1024)]
     max_blob_size: u64,

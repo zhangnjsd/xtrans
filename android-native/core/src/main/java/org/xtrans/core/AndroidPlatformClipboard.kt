@@ -2,6 +2,7 @@ package org.xtrans.core
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.MutableSharedFlow

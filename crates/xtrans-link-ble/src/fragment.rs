@@ -1,6 +1,6 @@
 use crate::{Error, Result};
 use std::time::{Duration, Instant};
-use xtrans_proto::consts::{FRAME_HEADER_LEN, MAX_FRAME_BLE};
+use xtrans_proto::consts::MAX_FRAME_BLE;
 
 pub const DEFAULT_ATT_MTU: usize = 23;
 pub const REQUESTED_ATT_MTU: u16 = 517;
@@ -54,19 +54,21 @@ impl Fragmenter {
         self.att_mtu = att_mtu;
     }
 
-    pub fn fragment(&self, frame: &[u8]) -> Result<Vec<Vec<u8>>> {
-        if frame.len() > MAX_FRAME_BLE || frame.len() < FRAME_HEADER_LEN {
-            return Err(Error::FrameTooLarge(frame.len()));
+    /// Splits one link-layer message (a Noise transport message) into
+    /// MTU-sized fragments; the content is opaque to this layer.
+    pub fn fragment(&self, message: &[u8]) -> Result<Vec<Vec<u8>>> {
+        if message.is_empty() || message.len() > MAX_FRAME_BLE {
+            return Err(Error::FrameTooLarge(message.len()));
         }
         let payload_len = fragment_payload_len(self.att_mtu);
         if payload_len == 0 {
             return Err(Error::FragmentTooLarge);
         }
-        let count = frame.len().div_ceil(payload_len);
+        let count = message.len().div_ceil(payload_len);
         if count > usize::from(SEQ_MASK) + 1 {
-            return Err(Error::FrameTooLarge(frame.len()));
+            return Err(Error::FrameTooLarge(message.len()));
         }
-        Ok(frame
+        Ok(message
             .chunks(payload_len)
             .enumerate()
             .map(|(seq, payload)| {
@@ -147,9 +149,8 @@ impl Reassembler {
             return Err(Error::FrameTooLarge(MAX_FRAME_BLE + 1));
         }
         if header.last {
-            let frame = self.pending.take().expect("active reassembly").bytes;
-            validate_frame_length(&frame)?;
-            return Ok(Some(frame));
+            let message = self.pending.take().expect("active reassembly").bytes;
+            return Ok(Some(message));
         }
         Ok(None)
     }
@@ -167,22 +168,4 @@ impl Reassembler {
     pub fn is_idle(&self) -> bool {
         self.pending.is_none()
     }
-}
-
-fn validate_frame_length(frame: &[u8]) -> Result<()> {
-    if frame.len() < FRAME_HEADER_LEN {
-        return Err(Error::LengthMismatch {
-            expected: FRAME_HEADER_LEN,
-            actual: frame.len(),
-        });
-    }
-    let body_len = u32::from_be_bytes(frame[1..5].try_into().expect("frame length")) as usize;
-    let expected = FRAME_HEADER_LEN + body_len;
-    if frame.len() != expected {
-        return Err(Error::LengthMismatch {
-            expected,
-            actual: frame.len(),
-        });
-    }
-    Ok(())
 }

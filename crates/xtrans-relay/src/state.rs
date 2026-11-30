@@ -34,7 +34,8 @@ impl Default for Config {
 #[derive(Debug, Default)]
 pub struct Rendezvous {
     pub messages: Vec<Vec<u8>>,
-    pub writers: usize,
+    /// Upper bound on stored messages; the channel carries one handshake.
+    pub max_messages: usize,
     pub joined: bool,
     pub expires_at: i64,
 }
@@ -132,6 +133,7 @@ impl AppState {
             slot.clone(),
             Rendezvous {
                 expires_at,
+                max_messages: 64,
                 ..Rendezvous::default()
             },
         );
@@ -142,8 +144,11 @@ impl AppState {
     pub fn rendezvous_put(&self, slot: &str, bytes: Vec<u8>) -> Result<(), crate::Error> {
         let mut inner = self.inner.lock().expect("state mutex");
         let r = inner.slots.get_mut(slot).ok_or(crate::Error::NotFound)?;
-        if r.expires_at <= chrono::Utc::now().timestamp() || r.writers >= 2 {
+        if r.expires_at <= chrono::Utc::now().timestamp() {
             return Err(crate::Error::Expired);
+        }
+        if r.messages.len() >= r.max_messages {
+            return Err(crate::Error::BadRequest("rendezvous slot is full".into()));
         }
         if bytes.len() > 4096 {
             return Err(crate::Error::BadRequest(
@@ -151,7 +156,6 @@ impl AppState {
             ));
         }
         r.messages.push(bytes);
-        r.writers += 1;
         Ok(())
     }
 

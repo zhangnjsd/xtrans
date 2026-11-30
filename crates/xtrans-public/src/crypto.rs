@@ -15,9 +15,21 @@ impl SharedSecret {
     pub fn from_static(private: &StaticSecret, peer: &PublicKey) -> Self {
         Self(private.diffie_hellman(peer).to_bytes())
     }
+
+    /// Derives the shared secret from the peer's raw X25519 public key bytes.
+    pub fn from_bytes(private: &StaticSecret, peer: [u8; 32]) -> Result<Self> {
+        let peer = PublicKey::from(peer);
+        if *peer.as_bytes() == [0u8; 32] {
+            return Err(Error::InvalidArgument(
+                "peer X25519 key is all zeros".into(),
+            ));
+        }
+        Ok(Self(private.diffie_hellman(&peer).to_bytes()))
+    }
 }
 
 /// XChaCha20-Poly1305 using the protocol's directional HKDF key.
+#[derive(Clone)]
 pub struct RelayCipher {
     cipher: XChaCha20Poly1305,
     from: [u8; 8],

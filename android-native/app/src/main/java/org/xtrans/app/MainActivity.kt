@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.xtrans.core.XtransRuntime
+import uniffi.xtrans.ConnectionState
 import uniffi.xtrans.MobileEvent
 
 class MainActivity : ComponentActivity() {
@@ -55,30 +56,45 @@ fun XtransScreen(runtime: XtransRuntime, startSync: () -> Unit, batterySettings:
     val context = androidx.compose.ui.platform.LocalContext.current
     var permissionsGranted by remember { mutableStateOf(PermissionSupport.hasRequiredPermissions(context)) }
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permissionsGranted = PermissionSupport.hasRequiredPermissions(context) }
+    var clipboardEnabled by remember { mutableStateOf(false) }
+    // The peer chosen for the next picked file; null keeps the offer until a target is chosen.
+    var selectedPeer by remember { mutableStateOf<String?>(null) }
+    var acceptedOffers by remember { mutableStateOf(setOf<ULong>()) }
     val directory = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { if (it != null) runtime.files.selectReceiveDirectory(it) }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
-        if (it != null) {
-            val offer = runtime.files.offer(it)
-            selectedPeer?.let { peer -> runtime.sendFile(peer, offer) } ?: run { runtime.sharedOffer = offer }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val offer = runtime.files.offer(uri)
+            val peer = selectedPeer
+            if (peer != null) runtime.sendFile(peer, offer) else runtime.sharedOffer = offer
         }
     }
     val peers = events.mapNotNull { (it as? MobileEvent.PeerConnected)?.let { peer -> peer.deviceId to peer.name } }.distinctBy { it.first }
     val offers = events.mapNotNull { (it as? MobileEvent.FileOfferReceived)?.offer }
-    val pairing = events.lastOrNull { it is MobileEvent.PairingRequired } as? MobileEvent.PairingRequired
+    var handledPairings by remember { mutableStateOf(setOf<String>()) }
+    val pairing = events.lastOrNull { it is MobileEvent.PairingRequired && it.peerId !in handledPairings } as? MobileEvent.PairingRequired
     val shared = runtime.sharedOffer
-    var clipboardEnabled by remember { mutableStateOf(false) }
-    var selectedPeer by remember { mutableStateOf<String?>(null) }
-    var acceptedOffers by remember { mutableStateOf(setOf<ULong>()) }
+    val connection = events.lastOrNull { it is MobileEvent.StateChanged } as? MobileEvent.StateChanged
+    val running = connection?.state == ConnectionState.RUNNING
+    val problem = (events.lastOrNull { it is MobileEvent.Error } as? MobileEvent.Error)?.detail
+        ?: connection?.detail?.takeIf { connection.state == ConnectionState.FAILED }
 
     pairing?.let { request ->
-        AlertDialog(onDismissRequest = {}, title = { Text("Verify device") }, text = { Text("Confirm that both devices show ${request.sas}.") }, confirmButton = { TextButton(onClick = { runtime.confirmPairing(request.peerId, true) }) { Text("Match") } }, dismissButton = { TextButton(onClick = { runtime.confirmPairing(request.peerId, false) }) { Text("Cancel") } })
+        val answer: (Boolean) -> Unit = { accepted ->
+            handledPairings = handledPairings + request.peerId
+            // The request may already be gone; the engine treats that as a no-op.
+            runCatching { runtime.confirmPairing(request.peerId, accepted) }
+        }
+        AlertDialog(onDismissRequest = {}, title = { Text("Verify device") }, text = { Text("Confirm that ${request.peerName} shows ${request.sas}.") }, confirmButton = { TextButton(onClick = { answer(true) }) { Text("Match") } }, dismissButton = { TextButton(onClick = { answer(false) }) { Text("Cancel") } })
     }
     Scaffold(topBar = { TopAppBar(title = { Text("xtrans") }) }) { padding ->
         LazyColumn(Modifier.padding(padding).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 Text(if (permissionsGranted) "Device ${runtime.deviceId}" else "Allow nearby devices and notifications to sync.")
                 if (!permissionsGranted) Button(onClick = { permissions.launch(PermissionSupport.requiredPermissions()) }) { Text("Grant permissions") }
-                Button(onClick = startSync, enabled = permissionsGranted) { Text("Start nearby sync") }
+                Button(onClick = { if (running) context.stopService(Intent(context, XtransService::class.java)) else startSync() }, enabled = permissionsGranted) {
+                    Text(if (running) "Stop nearby sync" else "Start nearby sync")
+                }
+                if (problem != null) Text("Error: $problem", color = MaterialTheme.colorScheme.error)
                 TextButton(onClick = batterySettings) { Text("Allow background activity") }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Clipboard sync", Modifier.weight(1f))

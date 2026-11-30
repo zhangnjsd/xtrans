@@ -1,7 +1,7 @@
 //! Persistent device identity and public identifiers.
 
 use blake3::hash;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+pub use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::{fmt, fs, io, path::Path};
@@ -79,6 +79,16 @@ impl Identity {
         &self.secret
     }
 
+    /// Signs `payload` with the certificate key.
+    pub fn sign(&self, payload: &[u8]) -> [u8; 64] {
+        use ed25519_dalek::Signer;
+        self.signing.sign(payload).to_bytes()
+    }
+
+    /// Self-signed DER certificate for the signing key.
+    pub fn certificate(&self) -> Vec<u8> {
+        crate::certificate::self_signed(&self.signing)
+    }
     pub fn verifying_key(&self) -> VerifyingKey {
         self.signing.verifying_key()
     }

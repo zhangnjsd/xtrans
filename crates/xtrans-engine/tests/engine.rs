@@ -9,7 +9,7 @@ use xtrans_engine::{
     Receiver, Sender, TransferPlan, WINDOW_SIZE,
 };
 use xtrans_proto::frame::Frame;
-use xtrans_proto::msg::{ClipKind, ClipPush, Message, TransferOffer};
+use xtrans_proto::msg::{ClipKind, ClipPush, Message, TransferEnd, TransferOffer};
 
 fn sample_bytes() -> Vec<u8> {
     (0..CHUNK_SIZE as usize * 2 + 731)
@@ -25,6 +25,15 @@ fn write_sample(directory: &tempfile::TempDir) -> (File, Vec<u8>) {
         File::open(directory.path().join("source.bin")).unwrap(),
         bytes,
     )
+}
+
+fn end(bytes: &[u8]) -> TransferEnd {
+    TransferEnd {
+        tid: 7,
+        ok: true,
+        blake3: *blake3::hash(bytes).as_bytes(),
+        req: 19,
+    }
 }
 
 fn offer(bytes: &[u8]) -> TransferOffer {
@@ -137,6 +146,44 @@ fn resume_survives_receiver_reopen_and_skips_chunks() {
     }
     let final_path = receiver.verify(&sender.finish(19).unwrap()).unwrap();
     assert_eq!(fs::read(final_path).unwrap(), bytes);
+}
+
+#[test]
+fn stale_resume_metadata_restarts_from_zero() {
+    let directory = tempfile::tempdir().unwrap();
+    let bytes = sample_bytes();
+    let (mut receiver, _) = Receiver::open(offer(&bytes), [1; 8], directory.path()).unwrap();
+    let (file, _) = write_sample(&directory);
+    let mut chunker = Chunker::new(file).unwrap();
+    let mut first = chunker.chunk(0).unwrap();
+    first.tid = 7;
+    receiver.receive(first).unwrap();
+    drop(receiver);
+
+    // The same file offered by a different peer must not reuse the partial data.
+    let (receiver, accept) = Receiver::open(offer(&bytes), [2; 8], directory.path()).unwrap();
+    assert_eq!(
+        accept.mode, 0,
+        "partial data from another peer is not reused"
+    );
+    assert!(accept.have.0.iter().all(|byte| *byte == 0));
+    drop(receiver);
+
+    let (mut receiver, accept) = Receiver::open(offer(&bytes), [2; 8], directory.path()).unwrap();
+    assert_eq!(accept.mode, 0, "the reset is durable");
+    let mut chunker =
+        Chunker::new(File::open(directory.path().join("source.bin")).unwrap()).unwrap();
+    for index in 0..3 {
+        let mut chunk = chunker.chunk(index).unwrap();
+        chunk.tid = 7;
+        receiver.receive(chunk).unwrap();
+    }
+    let path = receiver.verify(&end(&bytes)).unwrap();
+    assert_eq!(
+        fs::read(path).unwrap(),
+        bytes,
+        "restart delivers the full file"
+    );
 }
 
 #[test]

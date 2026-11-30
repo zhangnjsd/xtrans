@@ -219,3 +219,39 @@ async fn rendezvous_round_trip_and_single_use() {
     let (status, _) = send(&app, request()).await;
     assert_eq!(status, StatusCode::GONE);
 }
+
+/// The slot carries a whole handshake (dozens of messages), not two writes.
+#[tokio::test]
+async fn rendezvous_slot_accepts_a_full_handshake_and_caps_storage() {
+    let (app, _dir, _) = app(false).await;
+    let open = || {
+        Request::post("/v1/rendezvous")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"code":"B7K2Q9"}"#))
+            .unwrap()
+    };
+    let (_, first) = send(&app, open()).await;
+    let slot = serde_json::from_slice::<serde_json::Value>(&first).unwrap()["slot"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    send(&app, open()).await;
+    for _ in 0..64 {
+        let (status, _) = send(
+            &app,
+            Request::put(format!("/v1/rendezvous/{slot}"))
+                .body(Body::from(vec![9; 512]))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (status, _) = send(
+        &app,
+        Request::put(format!("/v1/rendezvous/{slot}"))
+            .body(Body::from(vec![9; 512]))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

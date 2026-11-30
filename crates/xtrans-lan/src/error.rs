@@ -61,6 +61,23 @@ pub enum LanError {
     NoiseProtocol(String),
 }
 
+impl From<xtrans_session::SessionError> for LanError {
+    fn from(error: xtrans_session::SessionError) -> Self {
+        match error {
+            xtrans_session::SessionError::Io(error) => Self::Io(error),
+            xtrans_session::SessionError::Protocol(error) => Self::Protocol(error),
+            xtrans_session::SessionError::Noise(error) => Self::Noise(error),
+            xtrans_session::SessionError::Timeout(duration) => Self::Timeout(duration),
+            xtrans_session::SessionError::Closed => Self::Closed,
+            xtrans_session::SessionError::PairingRejected => Self::PairingRejected,
+            xtrans_session::SessionError::IdentityMismatch => Self::IdentityMismatch,
+            xtrans_session::SessionError::UnexpectedMessage(ty) => Self::UnexpectedMessage(ty),
+            xtrans_session::SessionError::InvalidWire(reason) => Self::InvalidWire(reason),
+            xtrans_session::SessionError::NoiseProtocol(reason) => Self::NoiseProtocol(reason),
+        }
+    }
+}
+
 impl From<mdns_sd::Error> for LanError {
     fn from(error: mdns_sd::Error) -> Self {
         Self::Discovery(error.to_string())

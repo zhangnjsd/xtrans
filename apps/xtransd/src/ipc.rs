@@ -32,6 +32,31 @@ pub struct UiSnapshot {
     pub transfers: Vec<Transfer>,
     pub history: Vec<HistoryItem>,
     pub pairing: Option<PairingRequest>,
+    /// Incoming transfer waiting for the user's decision.
+    pub pending_transfer: Option<PendingTransfer>,
+    /// Dialable addresses of this daemon for manual pairing.
+    pub listen: Vec<String>,
+    /// Newest first.
+    pub routing_decisions: Vec<RoutingDecision>,
+}
+
+/// One persisted routing decision, as shown in the tray.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RoutingDecision {
+    pub timestamp_ms: u64,
+    pub chosen: String,
+    pub rule: String,
+    /// `transport: score` per candidate, in evaluation order.
+    pub candidates: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingTransfer {
+    pub tid: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub name: String,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +80,8 @@ pub struct Transfer {
     pub state: String,
     pub incoming: bool,
     pub transport: Option<String>,
+    /// Local path once an incoming transfer finished.
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +92,8 @@ pub struct HistoryItem {
     pub kind: String,
     pub timestamp_ms: u64,
     pub incoming: bool,
+    /// Content hash used to drop duplicates.
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +123,21 @@ pub enum IpcCommand {
         peer_id: String,
         accept: bool,
     },
+    /// Start a pairing with the device listening at `address`.
+    Pair {
+        address: String,
+    },
+    /// Connect to an already trusted device at `address` without a new SAS check.
+    Connect {
+        address: String,
+        peer_id: Option<String>,
+    },
+    /// Send a text snippet as a clipboard push to every online peer (test and CLI use).
+    SendClipboard {
+        text: String,
+        /// Restricts delivery to one trusted peer; an offline peer uses the relay fallback.
+        peer_id: Option<String>,
+    },
     TransferDecision {
         transfer_id: String,
         accept: bool,
@@ -104,6 +148,12 @@ pub enum IpcCommand {
     /// The engine opens its platform file chooser and sends the selection.
     PickFiles {
         peer_id: String,
+    },
+    /// Asks for a address and starts a pairing with the device there.
+    PairDevice,
+    /// Pairs through the relay rendezvous slot; asks for the code when omitted.
+    PairWithCode {
+        code: Option<String>,
     },
     ReloadConfig,
     ExportDiagnostics,
@@ -278,22 +328,43 @@ async fn dispatch(request: Request, service: &IpcService) -> Response {
         };
     }
     let command = match (request.method.as_str(), request.params) {
-        ("send_files", params) => {
-            parse(params).map(|(peer_id, paths)| IpcCommand::SendFiles { peer_id, paths })
-        }
+        ("send_files", params) => parse(params).map(|p: PeerPaths| IpcCommand::SendFiles {
+            peer_id: p.peer_id,
+            paths: p.paths,
+        }),
         ("pair_decision", params) => {
-            parse(params).map(|(peer_id, accept)| IpcCommand::PairDecision { peer_id, accept })
+            parse(params).map(|p: PeerDecision| IpcCommand::PairDecision {
+                peer_id: p.peer_id,
+                accept: p.accept,
+            })
+        }
+        ("pair", params) => parse(params).map(|params: PairParams| IpcCommand::Pair {
+            address: params.address,
+        }),
+        ("connect", params) => parse(params).map(|params: ConnectParams| IpcCommand::Connect {
+            address: params.address,
+            peer_id: params.peer_id,
+        }),
+        ("send_clipboard", params) => {
+            parse(params).map(|params: ClipboardParams| IpcCommand::SendClipboard {
+                text: params.text,
+                peer_id: params.peer_id,
+            })
         }
         ("transfer_decision", params) => {
-            parse(params).map(|(transfer_id, accept)| IpcCommand::TransferDecision {
-                transfer_id,
-                accept,
+            parse(params).map(|p: TransferDecisionParams| IpcCommand::TransferDecision {
+                transfer_id: p.transfer_id,
+                accept: p.accept,
             })
         }
         ("update_settings", params) => {
             parse(params).map(|settings| IpcCommand::UpdateSettings { settings })
         }
         ("pick_files", params) => parse(params).map(|peer_id| IpcCommand::PickFiles { peer_id }),
+        ("pair_device", _) => Ok(IpcCommand::PairDevice),
+        ("pair_with_code", params) => {
+            parse(params).map(|params: CodeParams| IpcCommand::PairWithCode { code: params.code })
+        }
         ("reload_config", _) => Ok(IpcCommand::ReloadConfig),
         ("export_diagnostics", _) => Ok(IpcCommand::ExportDiagnostics),
         ("quit", _) => Ok(IpcCommand::Quit),
@@ -306,6 +377,48 @@ async fn dispatch(request: Request, service: &IpcService) -> Response {
         },
         Err(error) => Response::error(request.id, error),
     }
+}
+
+#[derive(Deserialize)]
+struct PairParams {
+    address: String,
+}
+
+#[derive(Deserialize)]
+struct CodeParams {
+    #[serde(default)]
+    code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ClipboardParams {
+    text: String,
+    /// Restricts delivery to one trusted peer, which may be offline (relay fallback).
+    peer_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ConnectParams {
+    address: String,
+    peer_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PeerPaths {
+    peer_id: String,
+    paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct PeerDecision {
+    peer_id: String,
+    accept: bool,
+}
+
+#[derive(Deserialize)]
+struct TransferDecisionParams {
+    transfer_id: String,
+    accept: bool,
 }
 
 fn parse<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, String> {

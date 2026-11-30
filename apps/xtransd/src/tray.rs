@@ -17,6 +17,36 @@ impl XtransTray {
         }
     }
 
+    /// The newest routing decisions, one disabled row each.
+    fn recent_routing(&self) -> Vec<MenuItem<Self>> {
+        self.snapshot
+            .routing_decisions
+            .iter()
+            .take(5)
+            .map(|decision| {
+                // Shown as local wall-clock text; the timestamp itself stays in the export.
+                let seconds = decision.timestamp_ms / 1000;
+                let time = format!(
+                    "{:02}:{:02}:{:02}",
+                    seconds / 3600 % 24,
+                    seconds / 60 % 60,
+                    seconds % 60
+                );
+                StandardItem {
+                    label: format!(
+                        "{time} {} via {} [{}]",
+                        decision.chosen,
+                        decision.rule,
+                        decision.candidates.join(", ")
+                    ),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into()
+            })
+            .collect()
+    }
+
     fn action(label: impl Into<String>, command: IpcCommand) -> MenuItem<Self> {
         StandardItem {
             label: label.into(),
@@ -51,6 +81,70 @@ impl Tray for XtransTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut items = Vec::new();
+        if let Some(pairing) = &self.snapshot.pairing {
+            let peer_id = pairing.peer_id.clone();
+            items.push(
+                StandardItem {
+                    label: format!(
+                        "Pairing request: {} · code {}",
+                        if pairing.peer_name.is_empty() {
+                            "unknown device"
+                        } else {
+                            &pairing.peer_name
+                        },
+                        pairing.sas
+                    ),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(Self::action(
+                "Accept pairing",
+                IpcCommand::PairDecision {
+                    peer_id: peer_id.clone(),
+                    accept: true,
+                },
+            ));
+            items.push(Self::action(
+                "Reject pairing",
+                IpcCommand::PairDecision {
+                    peer_id,
+                    accept: false,
+                },
+            ));
+            items.push(MenuItem::Separator);
+        }
+        if let Some(pending) = &self.snapshot.pending_transfer {
+            let transfer_id = pending.tid.clone();
+            items.push(
+                StandardItem {
+                    label: format!(
+                        "Incoming file: {} ({})",
+                        pending.name,
+                        human_size(pending.size)
+                    ),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(Self::action(
+                "Accept file",
+                IpcCommand::TransferDecision {
+                    transfer_id: transfer_id.clone(),
+                    accept: true,
+                },
+            ));
+            items.push(Self::action(
+                "Decline file",
+                IpcCommand::TransferDecision {
+                    transfer_id,
+                    accept: false,
+                },
+            ));
+            items.push(MenuItem::Separator);
+        }
         let peer_count = self.snapshot.peers.len();
         let mut peers = Vec::with_capacity(peer_count.max(1));
         if self.snapshot.peers.is_empty() {
@@ -64,7 +158,11 @@ impl Tray for XtransTray {
             );
         } else {
             peers.extend(self.snapshot.peers.iter().map(|peer| {
-                let transport = peer.transport.as_deref().unwrap_or("offline");
+                let transport = if peer.online {
+                    peer.transport.clone().unwrap_or_else(|| "lan".into())
+                } else {
+                    "offline".into()
+                };
                 StandardItem {
                     label: format!("{} · {transport}", peer.name),
                     enabled: false,
@@ -72,6 +170,27 @@ impl Tray for XtransTray {
                 }
                 .into()
             }));
+        }
+        peers.push(MenuItem::Separator);
+        peers.push(Self::action(
+            "Pair with a new device…",
+            IpcCommand::PairDevice,
+        ));
+        if self.snapshot.relay_url.is_some() {
+            peers.push(Self::action(
+                "Pair with a code…",
+                IpcCommand::PairWithCode { code: None },
+            ));
+        }
+        if let Some(address) = self.snapshot.listen.first() {
+            peers.push(
+                StandardItem {
+                    label: format!("This device: {address}"),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
         }
         items.push(
             SubMenu {
@@ -135,7 +254,19 @@ impl Tray for XtransTray {
                     .checked_div(transfer.size)
                     .unwrap_or(0);
                 StandardItem {
-                    label: format!("{} · {percent}%", transfer.name),
+                    label: match transfer.state.as_str() {
+                        "done" | "sent" => format!(
+                            "{} {} · {}",
+                            if transfer.incoming { "⬇" } else { "⬆" },
+                            transfer.name,
+                            human_size(transfer.size)
+                        ),
+                        _ => format!(
+                            "{} {} · {percent}%",
+                            if transfer.incoming { "⬇" } else { "⬆" },
+                            transfer.name
+                        ),
+                    },
                     enabled: false,
                     ..Default::default()
                 }
@@ -194,7 +325,10 @@ impl Tray for XtransTray {
                     }
                     .into(),
                     Self::action("Export diagnostic bundle", IpcCommand::ExportDiagnostics),
-                ],
+                ]
+                .into_iter()
+                .chain(self.recent_routing())
+                .collect(),
                 ..Default::default()
             }
             .into(),
@@ -210,6 +344,21 @@ impl Tray for XtransTray {
         items.push(MenuItem::Separator);
         items.push(Self::action("Quit", IpcCommand::Quit));
         items
+    }
+}
+
+fn human_size(size: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = size as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{size} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 

@@ -44,7 +44,8 @@ class XtransRuntime(context: Context) {
         gatt.onFrame = { peer, frame -> engine.receiveFrame(peer, frame) }
         scope.launch {
             nsd.peers.collect { peer ->
-                if (_events.value.any { it is MobileEvent.StateChanged && it.state == ConnectionState.RUNNING }) {
+                // The flow resets to null when discovery restarts; only a resolved peer is reported.
+                if (peer != null && _events.value.any { it is MobileEvent.StateChanged && it.state == ConnectionState.RUNNING }) {
                     engine.discovered(peer)
                 }
             }

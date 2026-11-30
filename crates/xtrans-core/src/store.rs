@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 use std::{io, path::Path};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const SCHEMA: &str = "
 CREATE TABLE peers(id BLOB PRIMARY KEY, ed_pub BLOB, x_pub BLOB, name TEXT,
                    plat INTEGER, caps INTEGER, added_at INTEGER, last_seen INTEGER);
@@ -60,7 +60,16 @@ impl Store {
         if version < 1 {
             let transaction = self.connection.transaction()?;
             transaction.execute_batch(SCHEMA)?;
-            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.pragma_update(None, "user_version", 1)?;
+            transaction.commit()?;
+        }
+        if version < 2 {
+            // Outbound transfers keep the source path so an interrupted send can be re-offered.
+            let transaction = self.connection.transaction()?;
+            transaction.execute_batch(
+                "ALTER TABLE transfers ADD COLUMN source TEXT; UPDATE transfers SET source = '';",
+            )?;
+            transaction.pragma_update(None, "user_version", 2)?;
             transaction.commit()?;
         }
         Ok(())
@@ -145,14 +154,40 @@ impl Store {
 
     pub fn record_transfer(&self, transfer: &TransferRecord) -> Result<(), StoreError> {
         self.connection.execute(
-            "INSERT OR REPLACE INTO transfers(tid,peer,name,size,sha256,dir,state,bytes_done,updated_at,transport) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            rusqlite::params![transfer.tid, transfer.peer, transfer.name, transfer.size, transfer.sha256, transfer.direction, transfer.state, transfer.bytes_done, transfer.updated_at, transfer.transport],
+            "INSERT OR REPLACE INTO transfers(tid,peer,name,size,sha256,dir,state,bytes_done,updated_at,transport,source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            rusqlite::params![transfer.tid, transfer.peer, transfer.name, transfer.size, transfer.sha256, transfer.direction, transfer.state, transfer.bytes_done, transfer.updated_at, transfer.transport, transfer.source],
+        )?;
+        Ok(())
+    }
+
+    /// Outbound transfers that were interrupted before completion.
+    pub fn unfinished_outbound(&self) -> Result<Vec<TransferRecord>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT tid,peer,name,size,sha256,dir,state,bytes_done,updated_at,transport,source FROM transfers WHERE dir = 0 AND state IN (0,1) AND source != '' ORDER BY updated_at",
+        )?;
+        Ok(statement
+            .query_map([], TransferRecord::from_row)?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// Marks a transfer as finished or cancelled.
+    pub fn finish_transfer(&self, tid: i64, state: i64) -> Result<(), StoreError> {
+        self.connection.execute(
+            "UPDATE transfers SET state = ?2, updated_at = ?3 WHERE tid = ?1",
+            rusqlite::params![
+                tid,
+                state,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_millis() as i64)
+                    .unwrap_or_default()
+            ],
         )?;
         Ok(())
     }
 
     pub fn transfers(&self, limit: usize) -> Result<Vec<TransferRecord>, StoreError> {
-        let mut statement = self.connection.prepare("SELECT tid,peer,name,size,sha256,dir,state,bytes_done,updated_at,transport FROM transfers ORDER BY updated_at DESC LIMIT ?1")?;
+        let mut statement = self.connection.prepare("SELECT tid,peer,name,size,sha256,dir,state,bytes_done,updated_at,transport,source FROM transfers ORDER BY updated_at DESC LIMIT ?1")?;
         Ok(statement
             .query_map([limit as i64], TransferRecord::from_row)?
             .collect::<Result<_, _>>()?)
@@ -167,6 +202,23 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.connection.execute("INSERT INTO routing_log(ts,action,chosen,candidates,rule) VALUES(?1,'select',?2,?3,?4)", rusqlite::params![timestamp, chosen, candidates, rule])?;
         Ok(())
+    }
+
+    /// Newest first; `candidates` is the JSON array stored by `record_routing`.
+    pub fn routing_decisions(&self, limit: u32) -> Result<Vec<RoutingRecord>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT ts, chosen, candidates, rule FROM routing_log ORDER BY rowid DESC LIMIT ?1",
+        )?;
+        Ok(statement
+            .query_map([limit as i64], |row| {
+                Ok(RoutingRecord {
+                    timestamp: row.get(0)?,
+                    chosen: row.get(1)?,
+                    candidates: row.get(2)?,
+                    rule: row.get(3)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?)
     }
 }
 
@@ -238,6 +290,17 @@ pub struct TransferRecord {
     pub bytes_done: i64,
     pub updated_at: i64,
     pub transport: String,
+    /// Local path of an outbound file; empty for inbound transfers.
+    pub source: String,
+}
+
+/// One row of `routing_log`.
+#[derive(Debug, Clone)]
+pub struct RoutingRecord {
+    pub timestamp: i64,
+    pub chosen: String,
+    pub candidates: String,
+    pub rule: String,
 }
 
 impl TransferRecord {
@@ -253,6 +316,7 @@ impl TransferRecord {
             bytes_done: row.get(7)?,
             updated_at: row.get(8)?,
             transport: row.get(9)?,
+            source: row.get(10)?,
         })
     }
 }

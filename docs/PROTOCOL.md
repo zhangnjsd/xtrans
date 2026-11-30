@@ -128,6 +128,17 @@ It is the first message above the frame layer and inside Noise.
 | 2 | `msg` | tstr | Debug information without content |
 | 3 | `req_id` | u32 | Optional, associates the request |
 
+### 3.3a `IDENTITY`, Type 0x04
+
+Sent inside an established Noise channel when the handshake ran without a known peer identity (rendezvous pairing, §9.4).
+
+| Key | Field | Type | Description |
+|-----|-------|------|-------------|
+| 1 | `cert` | bstr | Self-signed X.509 certificate carrying the Ed25519 identity key |
+| 2 | `sig` | bstr(64) | Ed25519 signature over `b"xtrans-identity-v1" \|\| handshake_hash \|\| cert` |
+
+The receiver derives `dev_id = BLAKE3(ed25519_pub)[..8]` from the certificate. A signature that does not verify under the embedded key, or a `handshake_hash` that differs from the local one, terminates the session with `ERROR{Untrusted}`.
+
 ### 3.4 Error Codes
 
 | Code | Name | Session terminated |
@@ -162,7 +173,7 @@ It is the first message above the frame layer and inside Noise.
 | First connection | `Noise_XX_25519_ChaChaPoly_BLAKE2s` |
 | Trusted peer | `Noise_KK_25519_ChaChaPoly_BLAKE2s` |
 
-- `prologue = b"xtrans/1" || transport_tag || initiator_dev_id || responder_dev_id`
+- `prologue = b"xtrans/1" || transport_tag || initiator_dev_id || responder_dev_id`. For rendezvous pairing neither side knows the other's `dev_id` in advance, so both write sixteen zero bytes in place of the two identifiers; the identity is then bound by the signed `IDENTITY` message (§3.3a).
 
 | `transport_tag` | Link |
 |-----------------|------|
@@ -407,6 +418,7 @@ Repeat chunk_count-first_idx times:
 
 - The receiver places data at `first_idx + sequence`. `len` must equal `chunk_size`, except for the final chunk.
 - If link loss resets the stream, resume using the `.part` file and bitmap already written to disk.
+- After the receiver verifies `TRANSFER_END` (both hashes pass), it echoes the same `TRANSFER_END` back on the control stream. The sender keeps the transfer unfinished until this confirmation arrives, so a link loss before it triggers the resume flow in §8.2.
 
 ### 7.4 Discovery
 
@@ -533,6 +545,8 @@ GET  /v1/rendezvous/{slot}?since=<n> → 200 {"msgs":["<b64>",...],"next":n}
 
 - `code`: Six-character Crockford base32, spoken by the user or scanned; valid for 5 minutes and single-use.
 - The channel carries `Noise_XX` handshake messages from §4.1, followed by SAS pairing.
+- The slot stores every message and replays all of them to both readers; it does not track who wrote what. Each client keeps the digests of the messages it wrote and skips those when reading. A slot holds at most 64 messages, which is enough for the full handshake, `IDENTITY`, and `HELLO` exchange.
+- After the handshake each side sends `IDENTITY` (§3.3a), the initiator first, so that the certificate is bound to the handshake instead of being presented in clear.
 - The server cannot decrypt channel content because it is already Noise ciphertext, but it must still apply rate limits to prevent abuse.
 
 ### 9.5 Server Requirements

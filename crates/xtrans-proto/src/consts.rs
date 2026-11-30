@@ -4,7 +4,7 @@ use bitflags::bitflags;
 
 pub const PROTOCOL_VERSION: u16 = 0x0100;
 pub const ALPN: &[u8] = b"xtrans/1";
-pub const MDNS_SERVICE: &str = "_xtrans._udp.local";
+pub const MDNS_SERVICE: &str = "_xtrans._udp.local.";
 pub const DEFAULT_QUIC_PORT: u16 = 47820;
 pub const MAX_FRAME_BLE: usize = 262_144;
 pub const MAX_FRAME_LAN: usize = 1_048_576;
@@ -17,6 +17,14 @@ pub const BLE_GATT_CTRL: &str = "8f1e0002-3f8a-4b2c-9d31-6c5e7b0a1d11";
 pub const BLE_GATT_DATA: &str = "8f1e0003-3f8a-4b2c-9d31-6c5e7b0a1d11";
 pub const BLE_GATT_INFO: &str = "8f1e0004-3f8a-4b2c-9d31-6c5e7b0a1d11";
 pub const BLE_GATT_CREDIT: &str = "8f1e0005-3f8a-4b2c-9d31-6c5e7b0a1d11";
+
+/// `transport_tag` bound into the Noise prologue (PROTOCOL section 4.1).
+pub mod transport {
+    pub const BLE: u8 = 0x01;
+    pub const LAN: u8 = 0x02;
+    pub const P2P: u8 = 0x03;
+    pub const RELAY: u8 = 0x04;
+}
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -36,3 +44,6 @@ bitflags! {
         const NAT_PUNCH = 1 << 11;
     }
 }
+
+/// Domain separator for `IDENTITY` signatures over the Noise handshake hash.
+pub const IDENTITY_CONTEXT: &[u8] = b"xtrans-identity-v1";

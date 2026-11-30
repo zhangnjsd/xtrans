@@ -7,12 +7,12 @@ use xtrans_proto::msg::{self, ByteString, ClipKind, ClipPush, Message};
 pub(crate) fn encode_clip_frame(clip: ClipSnapshot, req: u32) -> Result<Vec<u8>, MobileError> {
     if clip.content.len() > 4096 {
         return Err(MobileError::InvalidInput {
-            message: "inline clipboard content exceeds 4096 bytes".into(),
+            detail: "inline clipboard content exceeds 4096 bytes".into(),
         });
     }
     if req == 0 {
         return Err(MobileError::InvalidInput {
-            message: "request id must be nonzero".into(),
+            detail: "request id must be nonzero".into(),
         });
     }
     let kind = if clip.mime.starts_with("image/") {
@@ -39,37 +39,37 @@ pub(crate) fn encode_clip_frame(clip: ClipSnapshot, req: u32) -> Result<Vec<u8>,
     Frame::new(
         ClipPush::TYPE,
         msg::encode(&push).map_err(|error| MobileError::Protocol {
-            message: error.to_string(),
+            detail: error.to_string(),
         })?,
     )
     .encode()
     .map_err(|error| MobileError::Protocol {
-        message: error.to_string(),
+        detail: error.to_string(),
     })
 }
 
 pub(crate) fn decode_clip_frame(bytes: Vec<u8>) -> Result<Vec<u8>, MobileError> {
     let frame = Frame::decode(&bytes, MAX_FRAME_BLE).map_err(|error| MobileError::Protocol {
-        message: error.to_string(),
+        detail: error.to_string(),
     })?;
     if frame.message_type != ClipPush::TYPE {
         return Err(MobileError::Protocol {
-            message: "frame is not CLIP_PUSH".into(),
+            detail: "frame is not CLIP_PUSH".into(),
         });
     }
     let push = msg::decode::<ClipPush>(&frame.body).map_err(|error| MobileError::Protocol {
-        message: error.to_string(),
+        detail: error.to_string(),
     })?;
     let content = push.inline.clone().ok_or_else(|| MobileError::Protocol {
-        message: "CLIP_PUSH has no inline content".into(),
+        detail: "CLIP_PUSH has no inline content".into(),
     })?;
     if content.0.len() as u64 != push.len || Sha256::digest(&content.0).as_slice() != push.sha256 {
         return Err(MobileError::Protocol {
-            message: "clipboard content does not match metadata".into(),
+            detail: "clipboard content does not match metadata".into(),
         });
     }
     msg::encode(&push).map_err(|error| MobileError::Protocol {
-        message: error.to_string(),
+        detail: error.to_string(),
     })
 }
 
@@ -78,23 +78,23 @@ pub(crate) fn fragment_ble_frame(
     att_mtu: u16,
 ) -> Result<Vec<Vec<u8>>, MobileError> {
     Frame::decode(&frame, MAX_FRAME_BLE).map_err(|error| MobileError::Protocol {
-        message: error.to_string(),
+        detail: error.to_string(),
     })?;
     let payload_len =
         usize::from(att_mtu)
             .checked_sub(5)
             .ok_or_else(|| MobileError::InvalidInput {
-                message: "ATT MTU must be at least 6".into(),
+                detail: "ATT MTU must be at least 6".into(),
             })?;
     if payload_len == 0 {
         return Err(MobileError::InvalidInput {
-            message: "ATT MTU leaves no fragment payload".into(),
+            detail: "ATT MTU leaves no fragment payload".into(),
         });
     }
     let count = frame.len().div_ceil(payload_len);
     if count > 16_384 {
         return Err(MobileError::InvalidInput {
-            message: "frame needs more than 16384 BLE fragments".into(),
+            detail: "frame needs more than 16384 BLE fragments".into(),
         });
     }
     Ok(frame

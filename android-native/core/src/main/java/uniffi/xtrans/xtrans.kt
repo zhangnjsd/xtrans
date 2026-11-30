@@ -2494,34 +2494,34 @@ sealed class MobileException: kotlin.Exception() {
     
     class InvalidInput(
         
-        val `message`: kotlin.String
+        val `detail`: kotlin.String
         ) : MobileException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "detail=${ `detail` }"
     }
     
     class Protocol(
         
-        val `message`: kotlin.String
+        val `detail`: kotlin.String
         ) : MobileException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "detail=${ `detail` }"
     }
     
     class Io(
         
-        val `message`: kotlin.String
+        val `detail`: kotlin.String
         ) : MobileException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "detail=${ `detail` }"
     }
     
     class Storage(
         
-        val `message`: kotlin.String
+        val `detail`: kotlin.String
         ) : MobileException() {
         override val message
-            get() = "message=${ `message` }"
+            get() = "detail=${ `detail` }"
     }
     
     class NotRunning(
@@ -2578,22 +2578,22 @@ public object FfiConverterTypeMobileError : FfiConverterRustBuffer<MobileExcepti
             is MobileException.InvalidInput -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
             is MobileException.Protocol -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
             is MobileException.Io -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
             is MobileException.Storage -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
             is MobileException.NotRunning -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
@@ -2610,22 +2610,22 @@ public object FfiConverterTypeMobileError : FfiConverterRustBuffer<MobileExcepti
         when(value) {
             is MobileException.InvalidInput -> {
                 buf.putInt(1)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is MobileException.Protocol -> {
                 buf.putInt(2)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is MobileException.Io -> {
                 buf.putInt(3)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is MobileException.Storage -> {
                 buf.putInt(4)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is MobileException.NotRunning -> {
@@ -2676,7 +2676,8 @@ sealed class MobileEvent {
     
     data class PairingRequired(
         val `peerId`: kotlin.String, 
-        val `sas`: kotlin.String) : MobileEvent()
+        val `sas`: kotlin.String, 
+        val `peerName`: kotlin.String) : MobileEvent()
         
     {
         
@@ -2719,7 +2720,7 @@ sealed class MobileEvent {
     }
     
     data class Error(
-        val `message`: kotlin.String) : MobileEvent()
+        val `detail`: kotlin.String) : MobileEvent()
         
     {
         
@@ -2755,6 +2756,7 @@ public object FfiConverterTypeMobileEvent : FfiConverterRustBuffer<MobileEvent>{
                 FfiConverterString.read(buf),
                 )
             4 -> MobileEvent.PairingRequired(
+                FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
@@ -2811,6 +2813,7 @@ public object FfiConverterTypeMobileEvent : FfiConverterRustBuffer<MobileEvent>{
                 4UL
                 + FfiConverterString.allocationSize(value.`peerId`)
                 + FfiConverterString.allocationSize(value.`sas`)
+                + FfiConverterString.allocationSize(value.`peerName`)
             )
         }
         is MobileEvent.ClipboardReceived -> {
@@ -2845,7 +2848,7 @@ public object FfiConverterTypeMobileEvent : FfiConverterRustBuffer<MobileEvent>{
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
                 4UL
-                + FfiConverterString.allocationSize(value.`message`)
+                + FfiConverterString.allocationSize(value.`detail`)
             )
         }
     }
@@ -2873,6 +2876,7 @@ public object FfiConverterTypeMobileEvent : FfiConverterRustBuffer<MobileEvent>{
                 buf.putInt(4)
                 FfiConverterString.write(value.`peerId`, buf)
                 FfiConverterString.write(value.`sas`, buf)
+                FfiConverterString.write(value.`peerName`, buf)
                 Unit
             }
             is MobileEvent.ClipboardReceived -> {
@@ -2899,7 +2903,7 @@ public object FfiConverterTypeMobileEvent : FfiConverterRustBuffer<MobileEvent>{
             }
             is MobileEvent.Error -> {
                 buf.putInt(8)
-                FfiConverterString.write(value.`message`, buf)
+                FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }

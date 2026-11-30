@@ -5,6 +5,7 @@ pub mod central;
 pub mod error;
 pub mod fragment;
 pub mod link;
+pub mod session;
 pub mod transport;
 
 pub use capability::{

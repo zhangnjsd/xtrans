@@ -9,10 +9,10 @@ namespace xtrans {
 
 [Error]
 interface MobileError {
-    InvalidInput(string message);
-    Protocol(string message);
-    Io(string message);
-    Storage(string message);
+    InvalidInput(string detail);
+    Protocol(string detail);
+    Io(string detail);
+    Storage(string detail);
     NotRunning();
     Busy();
 };
@@ -64,11 +64,11 @@ interface MobileEvent {
     StateChanged(ConnectionState state, string? detail);
     PeerDiscovered(PeerAddr peer);
     PeerConnected(string device_id, string name);
-    PairingRequired(string peer_id, string sas);
+    PairingRequired(string peer_id, string sas, string peer_name);
     ClipboardReceived(ClipSnapshot clip, string preview);
     FileOfferReceived(IncomingFile offer);
     TransferProgress(u64 transfer_id, string name, u64 bytes_done, u64 total_bytes, u32 rate_kib_s, TransferDirection direction, TransferStatus status);
-    Error(string message);
+    Error(string detail);
 };
 
 dictionary FileOffer {

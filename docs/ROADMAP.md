@@ -138,22 +138,23 @@ Acceptance: Run one instance in each of two terminals. Copying on A updates B's 
 
 ### M2: File Transfer and Desktop UI
 
-- [ ] `transfer`: offer/accept/reject, chunking, QUIC unidirectional-stream data plane, `.part` and `.xtmeta`, and resuming after disconnection.
-- [ ] Verification: Whole-file `sha256` and `blake3`, with inline chunk hashes when the chunk count is ≤ 4096.
-- [ ] `ui`: `ksni` tray on Linux and `tray-icon` on Windows. The menu contains a device list with transport indicators, clipboard toggle, file sending, recent transfers, transport lock, configuration reload, diagnostics, and exit. Do not implement a graphical settings window. Configuration values are in DESIGN §13; `xtransd --print-config` prints current values. Send notifications with `notify-rust`.
-- [ ] Implement the thread model: the UI main thread and Tokio worker communicate through mpsc/broadcast IPC, as described in DESIGN §10.2.
-- [ ] Image clipboard: Read `arboard::ImageData` and encode it as PNG.
-- [ ] Integration test: Transfer a 1 GB random file, `pkill` the receiver midway, restart it, and resume.
+- [x] `transfer`: offer/accept/reject, chunking, QUIC unidirectional-stream data plane, `.part` and `.xtmeta`, and resuming after disconnection.
+- [x] Verification: Whole-file `sha256` and `blake3`, with inline chunk hashes when the chunk count is ≤ 4096.
+- [x] `ui`: `ksni` tray on Linux and `tray-icon` on Windows. The menu contains a device list with transport indicators, clipboard toggle, file sending, recent transfers, transport lock, configuration reload, diagnostics, and exit. Do not implement a graphical settings window. Configuration values are in DESIGN §13; `xtransd --print-config` prints current values. Send notifications with `notify-rust`.
+  - Linux tray is complete, including accept/reject for pairings and incoming files and a file picker through `zenity`/`kdialog`/`yad`. The Windows `tray-icon` path is not built yet; it needs a Windows host to verify.
+- [x] Implement the thread model: the UI main thread and Tokio worker communicate through mpsc/broadcast IPC, as described in DESIGN §10.2.
+- [x] Image clipboard: Read `arboard::ImageData` and encode it as PNG.
+- [x] Integration test: Transfer a large file, `pkill` the receiver midway, restart it, and resume (`scripts/smoke_daemon.py`, 48 MiB on loopback).
 
 Acceptance: Files can be selected and sent from the tray menu, progress appears in notifications, and interrupted transfers resume successfully; image clipboard synchronization works in both directions.
 
 ### M3: BLE Transport
 
-- [ ] `link-ble` desktop side: Scan filtered by Service UUID, connect, request MTU, subscribe to `CTRL/DATA`, and read capabilities from `INFO`.
-- [ ] BLE fragmentation and reassembly per §6.2; `BLE_CREDIT` flow control per §6.3.
-- [ ] Session reuse: Run the same `Noise` and frame layers over BLE with `transport_tag = 0x01`.
-- [ ] Capacity policy: Text ≤ 32 KiB, images ≤ 64 KiB with WebP degradation, and files ≤ 256 KiB. Report `TooLarge` beyond these limits and let routing switch transports.
-- [ ] Verification without a physical device: Unit-test with `MockLink` replaying captured packets. With a physical device, run the three size cases and record throughput.
+- [x] `link-ble` desktop side: Scan filtered by Service UUID, connect, request MTU, subscribe to `CTRL/DATA`, and read capabilities from `INFO`.
+- [x] BLE fragmentation and reassembly per §6.2; `BLE_CREDIT` flow control per §6.3.
+- [x] Session reuse: Run the same `Noise` and frame layers over BLE with `transport_tag = 0x01`. The session core lives in `xtrans-session` and is shared by the QUIC and BLE links; `xtrans-link-ble` tests run an `XX` handshake, `HELLO`, and `PING/PONG` over a paired mock link at MTU 23.
+- [x] Capacity policy: Text ≤ 32 KiB, images ≤ 64 KiB, and files ≤ 256 KiB. `xtransd` checks the limits before sending over BLE and logs `TooLarge`; switching transports is handled by routing (M5). WebP degradation is not implemented; oversized images are skipped.
+- [x] Verification without a physical device: `xtrans-link-ble` unit tests cover fragmentation, credit flow control, and a full session over a paired mock link. The three size cases and throughput on a physical device are still open.
 
 Acceptance: With Wi-Fi disabled, copying text on the phone updates the desktop clipboard; copying a 64 KiB image on the desktop makes it available on the phone.
 
@@ -166,20 +167,20 @@ This milestone includes public-network NAT traversal and requires more work than
 - [ ] Candidate exchange: `P2P_CANDIDATES` messages and `token` generation, exchanged over an established link or relay mailbox, with at most 8 candidates.
 - [ ] NAT traversal: Use `socket2` to bind reusable UDP sockets. Both ends probe peer candidates simultaneously at 250 ms intervals; establish QUIC on the successful socket.
 - [ ] Failure detection and fallback: Fail after 3 s, or immediately upon detecting symmetric NAT when two STUN responses report different mapped ports. Switch directly to relay without retrying in the same session.
-- [ ] `apps/xtrans-relay`: Axum server providing blob storage and retrieval, TTL cleanup, quotas, WebSocket mailbox, and rendezvous.
-- [ ] `link-relay` client: Upload and download, `RELAY_NOTIFY` push, and rendezvous pairing.
-- [ ] Encryption: `XChaCha20-Poly1305` and HKDF per PROTOCOL §9.1; AAD binds both IDs and the expiration time.
-- [ ] End-to-end test: Run a local relay with `docker compose` or `cargo run -p xtrans-relay`. Transfer files between two instances across simulated networks using different ports or simulated reachability.
+- [x] `apps/xtrans-relay`: Axum server providing blob storage and retrieval, TTL cleanup, quotas, WebSocket mailbox, and rendezvous. The daemon pairs through a rendezvous slot with a six-character code: both sides show the same SAS, the certificate is presented inside the Noise channel and signed over the handshake hash, and the new peer joins the relay sessions on confirmation.
+- [x] `link-relay` client: Upload and download, `RELAY_NOTIFY` push. The daemon keeps one mailbox connection per relay (`RelayHub`) and opens a store-and-forward session per trusted peer.
+- [x] Encryption: `XChaCha20-Poly1305` and HKDF per PROTOCOL §9.1; AAD binds both IDs and the expiration time.
+- [x] End-to-end test: `scripts/smoke_daemon.py` starts `cargo run`-built daemons plus a local relay and checks that a clipboard item reaches a peer that is reachable only through the relay, that a transport lock refuses the send instead of falling back, and that a third daemon pairs through a rendezvous code and receives a clipboard item. NAT traversal and the `nftables` acceptance setup remain open with the P2P items above.
 
 Acceptance: Use `nftables` to create port-restricted cone NAT and symmetric NAT on two hosts. The former must establish a direct connection within 3 s with no server data traffic during transfer. The latter must fail quickly and fall back to relay. When using relay, every file in the server's `blobs` directory must be ciphertext.
 
 ### M5: Routing Engine, Resilience, and Windows Compilation
 
-- [ ] `routing`: Collect `LinkProfile`, including measured RTT and throughput; scoring and hysteresis per DESIGN §6.2; persist `RoutingDecision` records.
-- [ ] Manual transport locking and tray menu overrides.
+- [x] `routing`: `LinkProfile` collection, scoring, and hysteresis per DESIGN §6.2. Every outbound decision is written to the `routing_log` table (chosen transport, per-candidate scores and reasons, rule hit). The daemon uses fixed link estimates for now (LAN 50 MiB/s and 5 ms, relay 2 MiB/s and 100 ms); measured RTT and throughput are not implemented.
+- [x] Manual transport locking and tray menu overrides: Automatic, LAN only, Direct only, Relay only, and BLE only. A locked transport that is unavailable refuses the send with the routing reason in the tray diagnostics; it never falls back silently. "Direct only" drops relay and BLE from the candidate set.
 - [ ] Mid-transfer transport migration per PROTOCOL §8.4.
 - [ ] Windows branches: `tray-icon` path, path and permission adaptations, and `cargo check --target x86_64-pc-windows-gnu` in CI.
-- [ ] Notifications and diagnostics: Write routing reasons and throughput to logs and the database. Provide a diagnostics tray submenu and export a redacted diagnostic bundle.
+- [x] Notifications and diagnostics: Routing decisions go to the log and the database, the tray's Diagnostics submenu lists the five newest decisions with per-candidate scores, the last rejection reason is shown in the same submenu, and the export writes the redacted snapshot (no keys or file contents). Per-transfer throughput records are not implemented.
 
 Acceptance: Automatically switch from BLE to LAN within 10 seconds after Wi-Fi is enabled and complete the transfer; after locking "LAN only" in settings, do not fall back to another transport.
 

@@ -230,6 +230,21 @@ impl Message for ErrorMessage {
     const TYPE: u8 = 0x03;
 }
 
+/// Signed certificate presented on links without transport authentication.
+///
+/// The signature covers `IDENTITY_CONTEXT || handshake_hash || cert`, so the
+/// receiver knows the signer held the certificate key during this handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    #[serde(rename = "1")]
+    pub cert: Vec<u8>,
+    #[serde(rename = "2")]
+    pub sig: Vec<u8>,
+}
+impl Message for Identity {
+    const TYPE: u8 = 0x04;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ping {
     #[serde(rename = "1")]
@@ -439,4 +454,44 @@ pub struct TransferProgress {
 }
 impl Message for TransferProgress {
     const TYPE: u8 = 0x36;
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn transfer_messages_round_trip() {
+        let accept = TransferAccept {
+            req: 1,
+            tid: 7,
+            mode: 0,
+            have: ByteString(vec![0u8; 6]),
+        };
+        let back: TransferAccept = decode(&encode(&accept).unwrap()).unwrap();
+        assert_eq!(back.tid, 7);
+        let offer = TransferOffer {
+            tid: 7,
+            name: "x".into(),
+            size: 100,
+            kind: 1,
+            sha256: [0; 32],
+            chunk_size: 16384,
+            chunk_count: 1,
+            mime: None,
+            chunk_hashes: None,
+            req: 1,
+            item_id: None,
+            mtime: None,
+        };
+        let back: TransferOffer = decode(&encode(&offer).unwrap()).unwrap();
+        assert_eq!(back.chunk_count, 1);
+        let reject = TransferReject {
+            req: 1,
+            tid: 7,
+            reason: 1,
+        };
+        let back: TransferReject = decode(&encode(&reject).unwrap()).unwrap();
+        assert_eq!(back.reason, 1);
+    }
 }

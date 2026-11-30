@@ -21,8 +21,6 @@ pub enum Error {
     UnexpectedContinuation,
     #[error("frame exceeds BLE limit: {0} bytes")]
     FrameTooLarge(usize),
-    #[error("frame length mismatch: header {expected}, received {actual}")]
-    LengthMismatch { expected: usize, actual: usize },
     #[error("BLE reassembly timed out")]
     ReassemblyTimeout,
     #[error("invalid BLE credit value: {0}")]

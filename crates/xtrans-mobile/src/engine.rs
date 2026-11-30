@@ -1,10 +1,11 @@
 use rand::{Rng, RngExt};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use xtrans_core::identity::Identity;
 use xtrans_core::store::{ItemRecord, Store};
+use xtrans_lan::TrustedPeer;
 use xtrans_proto::consts::{Caps, INLINE_CLIP_THRESHOLD, MAX_FRAME_BLE, PROTOCOL_VERSION};
 use xtrans_proto::frame::Frame;
 use xtrans_proto::msg::{self, ByteString, ClipKind, ClipPush, Platform};
@@ -71,6 +72,7 @@ pub(crate) enum MobileEvent {
     PairingRequired {
         peer_id: String,
         sas: String,
+        peer_name: String,
     },
     ClipboardReceived {
         clip: ClipSnapshot,
@@ -89,7 +91,7 @@ pub(crate) enum MobileEvent {
         status: crate::TransferStatus,
     },
     Error {
-        message: String,
+        detail: String,
     },
 }
 
@@ -161,7 +163,18 @@ struct EngineState {
 }
 
 pub(crate) struct MobileEngine {
-    identity: Identity,
+    core: Arc<EngineCore>,
+}
+
+/// Shared engine state. It lives in its own `Arc` so session tasks can reach the
+/// engine without owning the UniFFI object.
+pub(crate) struct EngineCore {
+    identity: Arc<Identity>,
+    self_weak: Weak<EngineCore>,
+    device_name: String,
+    lan_port: u16,
+    runtime: tokio::runtime::Runtime,
+    lan: Mutex<Option<Arc<tokio::sync::Mutex<crate::lan::Lan>>>>,
     store: Mutex<Store>,
     listener: Arc<dyn MobileEventListener>,
     clipboard: Arc<dyn PlatformClipboard>,
@@ -169,7 +182,6 @@ pub(crate) struct MobileEngine {
     gatt: Arc<dyn PlatformGattServer>,
     p2p: Arc<dyn PlatformWifiP2p>,
     files: Arc<dyn PlatformFileStore>,
-    config: MobileConfig,
     state: Mutex<EngineState>,
 }
 
@@ -185,20 +197,32 @@ impl MobileEngine {
     ) -> Result<Self, MobileError> {
         if config.device_name.len() > 64 || config.device_name.is_empty() {
             return Err(MobileError::InvalidInput {
-                message: "device name must contain 1 to 64 UTF-8 bytes".into(),
+                detail: "device name must contain 1 to 64 UTF-8 bytes".into(),
             });
         }
         let root = std::path::Path::new(&config.data_dir);
         let identity = Identity::load_or_create(root.join("identity.json")).map_err(|error| {
             MobileError::Io {
-                message: error.to_string(),
+                detail: error.to_string(),
             }
         })?;
         let store = Store::open(root.join("xtrans.db")).map_err(|error| MobileError::Storage {
-            message: error.to_string(),
+            detail: error.to_string(),
         })?;
-        Ok(Self {
-            identity,
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|error| MobileError::Io {
+                detail: format!("async runtime: {error}"),
+            })?;
+        let core = Arc::new_cyclic(|weak| EngineCore {
+            identity: Arc::new(identity),
+            self_weak: weak.clone(),
+            device_name: config.device_name.clone(),
+            lan_port: config.lan_port,
+            runtime,
+            lan: Mutex::new(None),
             store: Mutex::new(store),
             listener: listener.into(),
             clipboard: clipboard.into(),
@@ -218,14 +242,68 @@ impl MobileEngine {
                 incoming: HashMap::new(),
                 next_transfer: 1,
             }),
-            config,
-        })
+        });
+        Ok(Self { core })
     }
 
     pub fn device_id(&self) -> String {
-        self.identity.display_id().to_string()
+        self.core.identity.display_id().to_string()
     }
 
+    pub fn start(&self) -> Result<(), MobileError> {
+        self.core.start()
+    }
+
+    pub fn stop(&self) -> Result<(), MobileError> {
+        self.core.stop()
+    }
+
+    pub fn set_clipboard_enabled(&self, enabled: bool) -> Result<(), MobileError> {
+        self.core.set_clipboard_enabled(enabled)
+    }
+
+    pub fn set_auto_receive(&self, enabled: bool) -> Result<(), MobileError> {
+        self.core.set_auto_receive(enabled)
+    }
+
+    pub fn poll_clipboard(&self) -> Result<(), MobileError> {
+        self.core.poll_clipboard()
+    }
+
+    pub fn discovered(&self, peer: PeerAddr) -> Result<(), MobileError> {
+        self.core.discovered(peer)
+    }
+
+    pub fn peer_connected(&self, peer_id: String, name: String) -> Result<(), MobileError> {
+        self.core.peer_connected(peer_id, name)
+    }
+
+    pub fn receive_frame(&self, peer_id: String, bytes: Vec<u8>) -> Result<(), MobileError> {
+        self.core.receive_frame(peer_id, bytes)
+    }
+
+    pub fn confirm_pairing(&self, peer_id: String, accepted: bool) -> Result<(), MobileError> {
+        self.core.confirm_pairing(peer_id, accepted)
+    }
+
+    pub fn send_clipboard(&self, peer_id: String, clip: ClipSnapshot) -> Result<(), MobileError> {
+        self.core.send_clipboard(peer_id, clip)
+    }
+
+    pub fn send_file(&self, peer_id: String, offer: FileOffer) -> Result<u64, MobileError> {
+        self.core.send_file(peer_id, offer)
+    }
+
+    pub fn accept_file(&self, transfer_id: u64, accepted: bool) -> Result<(), MobileError> {
+        self.core.accept_file(transfer_id, accepted)
+    }
+
+    pub fn file_chunk(&self, transfer_id: u64, index: u32) -> Result<Vec<u8>, MobileError> {
+        self.core.file_chunk(transfer_id, index)
+    }
+}
+
+impl EngineCore {
     fn hex_id(&self) -> String {
         self.identity
             .device_id()
@@ -281,23 +359,84 @@ impl MobileEngine {
         let mut txt = HashMap::from([
             ("v".into(), "1".into()),
             ("id".into(), self.hex_id()),
-            ("name".into(), self.config.device_name.clone()),
+            ("name".into(), self.device_name.clone()),
             ("plat".into(), "4".into()),
             ("caps".into(), caps.to_string()),
-            ("port".into(), self.config.lan_port.to_string()),
+            ("port".into(), self.lan_port.to_string()),
         ]);
         // The UniFFI map owns its values, so no Android-specific discovery code leaks here.
-        let info = gatt_info(
-            self.identity.device_id(),
-            self.config.device_name.clone(),
-            caps,
-        )?;
+        let info = gatt_info(self.identity.device_id(), self.device_name.clone(), caps)?;
         self.gatt.start(info)?;
         self.nsd
-            .advertise(self.config.lan_port, std::mem::take(&mut txt))?;
+            .advertise(self.lan_port, std::mem::take(&mut txt))?;
         self.nsd.browse();
         self.p2p.start()?;
+        self.start_lan()?;
         Ok(())
+    }
+
+    fn start_lan(&self) -> Result<(), MobileError> {
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<crate::lan::LanEvent>(64);
+        // The QUIC endpoint must be created inside the runtime context so the
+        // quinn driver can find the tokio handle.
+        let lan = {
+            let _guard = self.runtime.enter();
+            crate::lan::Lan::new(
+                self.identity.clone(),
+                self.device_name.clone(),
+                Platform::Android,
+                event_tx,
+            )?
+        };
+        let lan = Arc::new(tokio::sync::Mutex::new(lan));
+        *self.lan.lock().unwrap_or_else(|p| p.into_inner()) = Some(lan.clone());
+        // Peers that discover this phone first connect to it; the accept loop
+        // hands those connections to the same session table.
+        let accept = crate::lan::Lan::accept_loop(Arc::downgrade(&lan));
+        self.runtime.spawn(accept);
+
+        // Session events and inbound frames are handled on the runtime. The
+        // engine core is shared with the task through its weak self reference.
+        let Some(engine) = self.self_weak.upgrade() else {
+            return Err(MobileError::NotRunning);
+        };
+        self.runtime.spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                match event {
+                    crate::lan::LanEvent::Pairing(request) => engine.lan_pairing(request),
+                    crate::lan::LanEvent::Connected(peer) => engine.lan_connected(peer),
+                    crate::lan::LanEvent::Offline(id) => engine.lan_offline(id),
+                    crate::lan::LanEvent::Frame(peer, bytes) => {
+                        let _ = engine.receive_frame(peer, bytes);
+                    }
+                    crate::lan::LanEvent::Failure(detail) => {
+                        engine.emit(MobileEvent::Error { detail })
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn lan_pairing(&self, request: xtrans_lan::PairingRequest) {
+        let id = hex_of(request.peer_id);
+        self.state().pairing.insert(id.clone(), request.sas.clone());
+        // The name arrives with HELLO after confirmation; show the id until then.
+        let name = format!("device {}", &id[..8]);
+        self.emit(MobileEvent::PairingRequired {
+            peer_id: id,
+            sas: request.sas,
+            peer_name: name,
+        });
+    }
+
+    fn lan_connected(&self, peer: TrustedPeer) {
+        let id = hex_of(peer.device_id);
+        let _ = self.peer_connected(id, peer.name);
+    }
+
+    fn lan_offline(&self, id: [u8; 8]) {
+        self.state().peers.remove(&hex_of(id));
     }
 
     pub fn stop(&self) -> Result<(), MobileError> {
@@ -313,6 +452,13 @@ impl MobileEngine {
         self.nsd.stop();
         self.gatt.stop();
         self.p2p.stop();
+        if let Some(lan) = self.lan.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            self.runtime.block_on(async move {
+                if let Ok(mut lan) = lan.try_lock() {
+                    lan.close();
+                }
+            });
+        }
         self.emit(MobileEvent::StateChanged {
             state: ConnectionState::Stopped,
             detail: None,
@@ -362,10 +508,32 @@ impl MobileEngine {
         self.require_running()?;
         if peer.device_id.len() != 16 || !peer.device_id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(MobileError::InvalidInput {
-                message: "NSD device id must be 16 hexadecimal digits".into(),
+                detail: "NSD device id must be 16 hexadecimal digits".into(),
             });
         }
-        self.emit(MobileEvent::PeerDiscovered { peer });
+        self.emit(MobileEvent::PeerDiscovered { peer: peer.clone() });
+        let Ok(remote) = format!("{}:{}", peer.host, peer.port).parse() else {
+            return Err(MobileError::InvalidInput {
+                detail: "resolved address is not a socket address".into(),
+            });
+        };
+        let Some(lan) = self.lan.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
+            return Ok(());
+        };
+        self.runtime.spawn(async move {
+            let mut lan = lan.lock().await;
+            let id = crate::lan::hex16(&peer.device_id);
+            let connected = id.is_some_and(|id| lan.is_connected(id));
+            if connected {
+                return;
+            }
+            match id.filter(|id| lan.trusted(*id).is_some()) {
+                Some(id) => lan.connect(remote, id).await,
+                None => {
+                    let _ = lan.pair(remote).await;
+                }
+            }
+        });
         Ok(())
     }
 
@@ -383,7 +551,7 @@ impl MobileEngine {
         self.require_running()?;
         let frame =
             Frame::decode(&bytes, MAX_FRAME_BLE).map_err(|error| MobileError::Protocol {
-                message: error.to_string(),
+                detail: error.to_string(),
             })?;
         match frame.message_type {
             ClipPush::TYPE => {
@@ -436,7 +604,7 @@ impl MobileEngine {
                     .map_err(protocol_error)?;
                 if data.data.0.len() > 512 {
                     return Err(MobileError::Protocol {
-                        message: "BLE file chunk exceeds 512 bytes".into(),
+                        detail: "BLE file chunk exceeds 512 bytes".into(),
                     });
                 }
                 self.files.write_chunk(data.tid, data.idx, data.data.0)?;
@@ -515,12 +683,12 @@ impl MobileEngine {
         }
         let Some(inline) = push.inline else {
             return Err(MobileError::Protocol {
-                message: "non-inline clipboard content requires a transfer offer".into(),
+                detail: "non-inline clipboard content requires a transfer offer".into(),
             });
         };
         if inline.0.len() as u64 != push.len || content_hash(&inline.0) != push.sha256 {
             return Err(MobileError::Protocol {
-                message: "clipboard length or SHA-256 does not match its metadata".into(),
+                detail: "clipboard length or SHA-256 does not match its metadata".into(),
             });
         }
         let clip = ClipSnapshot {
@@ -552,13 +720,22 @@ impl MobileEngine {
 
     pub fn confirm_pairing(&self, peer_id: String, accepted: bool) -> Result<(), MobileError> {
         self.require_running()?;
+        // A request may already be gone (double tap, or the peer gave up);
+        // confirming twice is not an error.
         if self.state().pairing.remove(&peer_id).is_none() {
-            return Err(MobileError::InvalidInput {
-                message: "no pairing request exists for this peer".into(),
-            });
+            return Ok(());
         }
         if !accepted {
             self.state().peers.remove(&peer_id);
+        }
+        if let Some(id) = crate::lan::hex16(&peer_id) {
+            let lan = self.lan.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(lan) = lan {
+                self.runtime.spawn(async move {
+                    let mut lan = lan.lock().await;
+                    lan.confirm(id, accepted).await;
+                });
+            }
         }
         Ok(())
     }
@@ -571,7 +748,7 @@ impl MobileEngine {
         validate_clip(&clip)?;
         if clip.content.len() > INLINE_CLIP_THRESHOLD {
             return Err(MobileError::InvalidInput {
-                message: "clipboard content over 4096 bytes must use a transfer offer".into(),
+                detail: "clipboard content over 4096 bytes must use a transfer offer".into(),
             });
         }
         let hash = content_hash(&clip.content);
@@ -618,7 +795,7 @@ impl MobileEngine {
         self.require_running()?;
         if offer.name.is_empty() || offer.name.len() > 255 || offer.size == 0 {
             return Err(MobileError::InvalidInput {
-                message: "file offer has an invalid name or size".into(),
+                detail: "file offer has an invalid name or size".into(),
             });
         }
         let chunk_size = (offer.size / 1024)
@@ -680,7 +857,7 @@ impl MobileEngine {
             || offer.chunk_count == 0
         {
             return Err(MobileError::Protocol {
-                message: "invalid incoming file offer".into(),
+                detail: "invalid incoming file offer".into(),
             });
         }
         let incoming = IncomingFile {
@@ -705,7 +882,7 @@ impl MobileEngine {
             .get(&transfer_id)
             .cloned()
             .ok_or_else(|| MobileError::InvalidInput {
-                message: "unknown incoming transfer".into(),
+                detail: "unknown incoming transfer".into(),
             })?;
         if accepted {
             self.files.begin(incoming.clone())?;
@@ -746,7 +923,7 @@ impl MobileEngine {
             .get(&transfer_id)
             .cloned()
             .ok_or_else(|| MobileError::InvalidInput {
-                message: "unknown outgoing transfer".into(),
+                detail: "unknown outgoing transfer".into(),
             })?;
         let chunk_size = (offer.size / 1024)
             .next_power_of_two()
@@ -822,7 +999,7 @@ impl MobileEngine {
             .get(&transfer_id)
             .cloned()
             .ok_or_else(|| MobileError::InvalidInput {
-                message: "unknown outgoing transfer".into(),
+                detail: "unknown outgoing transfer".into(),
             })?;
         let chunk_size = (offer.size / 1024)
             .next_power_of_two()
@@ -830,7 +1007,7 @@ impl MobileEngine {
         let offset = u64::from(index) * u64::from(chunk_size);
         if offset >= offer.size {
             return Err(MobileError::InvalidInput {
-                message: "file chunk index is out of range".into(),
+                detail: "file chunk index is out of range".into(),
             });
         }
         self.files.read_chunk(
@@ -841,13 +1018,30 @@ impl MobileEngine {
     }
 
     fn send_frame(&self, peer_id: &str, frame: Frame) -> Result<(), MobileError> {
-        self.gatt
-            .send(peer_id.into(), frame.encode().map_err(protocol_error)?)
+        let encoded = frame.encode().map_err(protocol_error)?;
+        if self.lan_send(peer_id, &frame, &encoded) {
+            return Ok(());
+        }
+        self.gatt.send(peer_id.into(), encoded)
+    }
+
+    fn lan_send(&self, peer_id: &str, frame: &Frame, encoded: &[u8]) -> bool {
+        let guard = self.lan.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(lan) = guard.as_ref() else {
+            return false;
+        };
+        lan.try_lock()
+            .map(|lan| lan.send(peer_id, frame, encoded))
+            .unwrap_or(false)
     }
 
     fn emit(&self, event: MobileEvent) {
         self.listener.on_event(event);
     }
+}
+
+fn hex_of(id: [u8; 8]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn default_caps() -> Caps {
@@ -879,12 +1073,12 @@ fn gatt_info(device_id: [u8; 8], name: String, caps: u32) -> Result<Vec<u8>, Mob
         max_frame: MAX_FRAME_BLE as u32,
     })
     .map_err(|error| MobileError::Protocol {
-        message: error.to_string(),
+        detail: error.to_string(),
     })?;
     let mut output = Vec::new();
     ciborium::into_writer(&integer_keys(value), &mut output).map_err(|error| {
         MobileError::Protocol {
-            message: error.to_string(),
+            detail: error.to_string(),
         }
     })?;
     Ok(output)
@@ -942,7 +1136,7 @@ fn now_ms() -> u64 {
 fn validate_clip(clip: &ClipSnapshot) -> Result<(), MobileError> {
     if clip.mime.is_empty() || clip.mime.len() > 255 {
         return Err(MobileError::InvalidInput {
-            message: "clipboard MIME type is empty or too long".into(),
+            detail: "clipboard MIME type is empty or too long".into(),
         });
     }
     Ok(())
@@ -950,13 +1144,13 @@ fn validate_clip(clip: &ClipSnapshot) -> Result<(), MobileError> {
 
 fn protocol_error(error: xtrans_proto::error::ProtocolError) -> MobileError {
     MobileError::Protocol {
-        message: error.to_string(),
+        detail: error.to_string(),
     }
 }
 
 fn storage_error(error: xtrans_core::store::StoreError) -> MobileError {
     MobileError::Storage {
-        message: error.to_string(),
+        detail: error.to_string(),
     }
 }
 

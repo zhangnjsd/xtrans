@@ -200,6 +200,14 @@ impl Sender {
         }
     }
 
+    pub fn plan(&self) -> &TransferPlan {
+        &self.chunker.plan
+    }
+
+    pub fn tid(&self) -> u64 {
+        self.tid
+    }
+
     pub fn resume(&mut self, accept: TransferAccept) -> Result<Vec<TransferData>, EngineError> {
         if accept.tid != self.tid {
             return Err(EngineError::UnknownTransfer(accept.tid));
@@ -375,30 +383,14 @@ impl Receiver<FileChunkStorage> {
             .read(true)
             .write(true)
             .open(&part_path)?;
-        let have = if meta_path.exists() {
-            let metadata: ResumeMetadata = decode_metadata(&fs::read(&meta_path)?)?;
-            if metadata.tid != offer.message().tid
-                || metadata.sha256 != offer.message().sha256
-                || metadata.size != offer.message().size
-                || metadata.chunk_size != CHUNK_SIZE
-                || metadata.chunk_count != offer.message().chunk_count
-                || metadata.peer != peer
-                || metadata.name != offer.message().name
-            {
-                return Err(EngineError::InvalidTransfer(
-                    "resume metadata does not match offer".into(),
-                ));
+        let have = match load_resume(&meta_path, &offer, peer, &mut part) {
+            Ok(Some(have)) => have,
+            // Stale or damaged partial data is discarded; the transfer restarts from zero.
+            Ok(None) | Err(_) => {
+                let _ = fs::remove_file(&meta_path);
+                part.set_len(0)?;
+                ChunkBitmap::new(offer.message().chunk_count)
             }
-            let have = ChunkBitmap::from_bytes(metadata.have.0, offer.message().chunk_count)?;
-            for index in 0..offer.message().chunk_count {
-                if have.contains(index) {
-                    verify_stored_chunk(&offer, &mut part, index)?;
-                }
-            }
-            have
-        } else {
-            part.set_len(0)?;
-            ChunkBitmap::new(offer.message().chunk_count)
         };
         part.set_len(offer.message().size)?;
         let mode = u8::from(have.count() != 0);
@@ -482,6 +474,29 @@ impl<S: ChunkStorage> Receiver<S> {
         Ok(self.have.count() == self.offer.message().chunk_count)
     }
 
+    /// Transfer identifier of the offer being received.
+    pub fn tid(&self) -> u64 {
+        self.offer.message().tid
+    }
+
+    /// Bytes verified and written so far.
+    pub fn bytes_done(&self) -> u64 {
+        (0..self.offer.message().chunk_count)
+            .filter(|index| self.have.contains(*index))
+            .map(|index| chunk_len(self.offer.message().size, index).unwrap_or(0) as u64)
+            .sum()
+    }
+
+    /// Name of the file being received.
+    pub fn name(&self) -> &str {
+        &self.offer.message().name
+    }
+
+    /// Total size announced in the offer.
+    pub fn size(&self) -> u64 {
+        self.offer.message().size
+    }
+
     pub fn accept(&self) -> TransferAccept {
         TransferAccept {
             req: self.offer.message().req,
@@ -549,6 +564,34 @@ impl<S: ChunkStorage> Receiver<S> {
         fs::rename(temporary, meta_path)?;
         Ok(())
     }
+}
+
+/// Revalidates stored chunks against the offer; returns None when nothing can be reused.
+fn load_resume(
+    meta_path: &Path,
+    offer: &FileOffer,
+    peer: DeviceId,
+    part: &mut File,
+) -> Result<Option<ChunkBitmap>, EngineError> {
+    let bytes = fs::read(meta_path)?;
+    let metadata: ResumeMetadata = decode_metadata(&bytes)?;
+    if metadata.tid != offer.message().tid
+        || metadata.sha256 != offer.message().sha256
+        || metadata.size != offer.message().size
+        || metadata.chunk_size != CHUNK_SIZE
+        || metadata.chunk_count != offer.message().chunk_count
+        || metadata.peer != peer
+        || metadata.name != offer.message().name
+    {
+        return Ok(None);
+    }
+    let have = ChunkBitmap::from_bytes(metadata.have.0, offer.message().chunk_count)?;
+    for index in 0..offer.message().chunk_count {
+        if have.contains(index) && verify_stored_chunk(offer, part, index).is_err() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(have))
 }
 
 fn decode_metadata(bytes: &[u8]) -> Result<ResumeMetadata, EngineError> {

@@ -4,8 +4,14 @@
 //! transfer gets its own unidirectional stream using the raw chunk format from
 //! PROTOCOL section 7.3.
 
-use xtrans_engine::{EngineError, io::{FrameIo, IoFuture}};
-use xtrans_proto::{frame::Frame, msg::{Message as _, TransferData}};
+use xtrans_engine::{
+    EngineError,
+    io::{FrameIo, IoFuture},
+};
+use xtrans_proto::{
+    frame::Frame,
+    msg::{Message as _, TransferData},
+};
 
 use crate::{error::Result, session::Session};
 

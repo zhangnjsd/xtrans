@@ -118,6 +118,19 @@ impl DesktopClipboard {
     }
 }
 
+impl xtrans_engine::io::ClipboardSink for DesktopClipboard {
+    fn apply<'a>(&'a mut self, content: &'a [u8]) -> xtrans_engine::io::IoFuture<'a, ()> {
+        Box::pin(async move {
+            let content = match content {
+                bytes if bytes.starts_with(b"\x89PNG") => ClipContent::Png(bytes.to_vec()),
+                bytes => ClipContent::Text(String::from_utf8_lossy(bytes).into_owned()),
+            };
+            self.write(&content)
+                .map_err(|error| xtrans_engine::EngineError::Peer(error.to_string()))
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SensitiveAction {
     Allow,

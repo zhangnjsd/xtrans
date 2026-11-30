@@ -65,7 +65,9 @@ pub(crate) fn endpoint_on(
     })
 }
 
-pub(crate) fn endpoint_pair(identity: &Identity) -> Result<(Endpoint, SocketAddr)> {
+/// A QUIC endpoint that listens on the default port ring and also initiates
+/// connections. Peers reach it at the returned address.
+pub fn endpoint_pair(identity: &Identity) -> Result<(Endpoint, SocketAddr)> {
     let server = server_config(identity)?;
     endpoint(identity, Some(server))
 }
@@ -98,30 +100,13 @@ fn tls_material(
     CertificateDer<'static>,
     rustls::pki_types::PrivateKeyDer<'static>,
 )> {
-    let secret = identity.signing_key().to_keypair_bytes();
-    let mut pkcs8 = vec![
-        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
-        0x20,
-    ];
-    pkcs8.extend_from_slice(&secret[..32]);
-    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8);
-    let key = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&key_der, &rcgen::PKCS_ED25519)
-        .map_err(|error| Error::Certificate(error.to_string()))?;
-    let params = rcgen::CertificateParams::new(vec!["xtrans.local".into()])
-        .map_err(|error| Error::Certificate(error.to_string()))?;
-    let certified = rcgen::CertifiedKey {
-        cert: params
-            .self_signed(&key)
-            .map_err(|error| Error::Certificate(error.to_string()))?,
-        signing_key: key,
-    };
-    let cert = certified.cert.der().clone();
-    let key = certified
-        .signing_key
-        .serialize_der()
-        .try_into()
-        .map_err(|_| Error::Certificate("invalid private key".into()))?;
-    Ok((cert, key))
+    let cert = xtrans_core::certificate::self_signed(identity.signing_key());
+    let key = xtrans_core::certificate::pkcs8_der(identity.signing_key());
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key);
+    Ok((
+        rustls::pki_types::CertificateDer::from(cert),
+        rustls::pki_types::PrivateKeyDer::Pkcs8(key),
+    ))
 }
 
 pub(crate) fn server_config(identity: &Identity) -> Result<ServerConfig> {

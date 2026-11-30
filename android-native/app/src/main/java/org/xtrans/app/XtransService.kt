@@ -37,7 +37,7 @@ class XtransService : Service() {
     }
 
     override fun onDestroy() {
-        runtime.stopSafely()
+        runtime.stop()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }

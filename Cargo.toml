@@ -17,6 +17,7 @@ confy = "2.0.0"
 directories = "6.0.0"
 ed25519-dalek = "3.0.0"
 hex = "0.4.3"
+notify-rust = "4.19.0"
 rand = "0.10.4"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }

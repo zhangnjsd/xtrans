@@ -22,11 +22,17 @@ pub trait TrustStore: Send + Sync + 'static {
     fn get(&self, device_id: &DeviceId) -> Result<Option<TrustedPeer>>;
     fn put(&self, peer: &TrustedPeer) -> Result<()>;
     fn remove(&self, device_id: &DeviceId) -> Result<bool>;
+    /// Every trusted peer.
+    fn all(&self) -> Result<Vec<TrustedPeer>>;
 }
 
 impl<T: TrustStore> TrustStore for Arc<T> {
     fn get(&self, device_id: &DeviceId) -> Result<Option<TrustedPeer>> {
         (**self).get(device_id)
+    }
+
+    fn all(&self) -> Result<Vec<TrustedPeer>> {
+        (**self).all()
     }
 
     fn put(&self, peer: &TrustedPeer) -> Result<()> {
@@ -91,6 +97,67 @@ impl TrustStore for SqliteTrustStore {
                 .map_err(|_| LanError::InvalidRecord("stored platform"))?,
             capabilities,
         }))
+    }
+
+    fn all(&self) -> Result<Vec<TrustedPeer>> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| storage_error("lock poisoned"))?;
+        let connection = store.connection();
+        let mut statement = connection
+            .prepare("SELECT id, ed_pub, x_pub, name, plat, caps FROM peers ORDER BY name")
+            .map_err(storage_error)?;
+        let rows =
+            statement
+                .query_map([], |row| {
+                    Ok(TrustedPeer {
+                        device_id: row.get::<_, Vec<u8>>(0)?.as_slice().try_into().map_err(
+                            |_| {
+                                rusqlite::Error::InvalidColumnType(
+                                    0,
+                                    "id".into(),
+                                    rusqlite::types::Type::Blob,
+                                )
+                            },
+                        )?,
+                        ed25519: row
+                            .get::<_, Vec<u8>>(1)?
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| {
+                                rusqlite::Error::InvalidColumnType(
+                                    1,
+                                    "ed_pub".into(),
+                                    rusqlite::types::Type::Blob,
+                                )
+                            })?,
+                        x25519: row
+                            .get::<_, Vec<u8>>(2)?
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| {
+                                rusqlite::Error::InvalidColumnType(
+                                    2,
+                                    "x_pub".into(),
+                                    rusqlite::types::Type::Blob,
+                                )
+                            })?,
+                        name: row.get(3)?,
+                        platform: Platform::try_from(row.get::<_, u8>(4)?).map_err(|_| {
+                            rusqlite::Error::InvalidColumnType(
+                                4,
+                                "plat".into(),
+                                rusqlite::types::Type::Integer,
+                            )
+                        })?,
+                        capabilities: row.get(5)?,
+                    })
+                })
+                .map_err(storage_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(storage_error)?;
+        Ok(rows)
     }
 
     fn put(&self, peer: &TrustedPeer) -> Result<()> {
@@ -170,6 +237,16 @@ impl TrustStore for MemoryTrustStore {
             .map_err(|_| storage_error("lock poisoned"))?
             .get(device_id)
             .cloned())
+    }
+
+    fn all(&self) -> Result<Vec<TrustedPeer>> {
+        Ok(self
+            .peers
+            .lock()
+            .map_err(|_| storage_error("lock poisoned"))?
+            .values()
+            .cloned()
+            .collect())
     }
 
     fn put(&self, peer: &TrustedPeer) -> Result<()> {

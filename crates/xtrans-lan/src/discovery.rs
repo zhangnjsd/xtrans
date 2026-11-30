@@ -53,8 +53,8 @@ impl Discovery {
         let properties = [
             ("v".to_string(), "1".to_string()),
             ("id".to_string(), id.clone()),
-            ("name".to_string(), name.to_string()),
-            ("plat".to_string(), platform_name(platform).to_string()),
+            ("name".to_string(), encode_name(name)),
+            ("plat".to_string(), (platform as u8).to_string()),
             ("caps".to_string(), capabilities.bits().to_string()),
             ("port".to_string(), port.to_string()),
         ];
@@ -76,6 +76,18 @@ impl Discovery {
             self.events = Some(self.daemon.browse(MDNS_SERVICE)?);
         }
         Ok(())
+    }
+
+    /// Waits for the next resolved peer, skipping the local device.
+    pub async fn next_peer(&mut self, local: [u8; 8]) -> Option<DiscoveredPeer> {
+        loop {
+            let event = self.next().await?;
+            if let Some(peer) = peer_from_event(event)
+                && peer.device_id != local
+            {
+                return Some(peer);
+            }
+        }
     }
 
     pub async fn next(&mut self) -> Option<ServiceEvent> {
@@ -110,7 +122,10 @@ fn peer_from_service(
         return None;
     }
     let device_id = decode_device_id(properties.get_property_val_str("id")?)?;
-    let platform = parse_platform(properties.get_property_val_str("plat")?)?;
+    let platform = properties
+        .get_property_val_str("plat")
+        .and_then(|value| value.parse::<u8>().ok())
+        .and_then(|value| Platform::try_from(value).ok())?;
     let capabilities = properties.get_property_val_str("caps")?.parse().ok()?;
     let port = properties
         .get_property_val_str("port")
@@ -118,7 +133,7 @@ fn peer_from_service(
         .unwrap_or(default_port);
     Some(DiscoveredPeer {
         device_id,
-        name: properties.get_property_val_str("name")?.to_string(),
+        name: decode_name(properties.get_property_val_str("name")?)?,
         platform,
         capabilities,
         addresses: addresses
@@ -156,23 +171,40 @@ fn digit(byte: u8) -> Option<u8> {
     }
 }
 
-fn platform_name(platform: Platform) -> &'static str {
-    match platform {
-        Platform::Linux => "linux",
-        Platform::Windows => "windows",
-        Platform::MacOs => "macos",
-        Platform::Android => "android",
+/// Percent-encodes a device name per RFC 3986 (unreserved characters stay as is).
+fn encode_name(name: &str) -> String {
+    let mut encoded = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char)
+            }
+            other => encoded.push_str(&format!("%{other:02X}")),
+        }
     }
+    encoded
 }
 
-fn parse_platform(value: &str) -> Option<Platform> {
-    match value {
-        "linux" => Some(Platform::Linux),
-        "windows" => Some(Platform::Windows),
-        "macos" => Some(Platform::MacOs),
-        "android" => Some(Platform::Android),
-        _ => None,
+/// Decodes a percent-encoded device name; non-UTF-8 is replaced lossily.
+fn decode_name(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                let hi = digit(*bytes.get(index + 1)?)?;
+                let lo = digit(*bytes.get(index + 2)?)?;
+                decoded.push((hi << 4) | lo);
+                index += 3;
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
     }
+    Some(String::from_utf8_lossy(&decoded).into_owned())
 }
 
 #[cfg(test)]
@@ -180,6 +212,16 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use super::*;
+
+    #[test]
+    fn name_round_trips_through_percent_encoding() {
+        let name = "shizaku's 笔记本 (work) 100%";
+        assert_eq!(
+            encode_name(name),
+            "shizaku%27s%20%E7%AC%94%E8%AE%B0%E6%9C%AC%20%28work%29%20100%25"
+        );
+        assert_eq!(decode_name(&encode_name(name)).as_deref(), Some(name));
+    }
 
     #[test]
     fn parses_advertisement() {
@@ -194,7 +236,7 @@ mod tests {
                 ("v".to_string(), "1".to_string()),
                 ("id".to_string(), encode_device_id(&identity.device_id())),
                 ("name".to_string(), "laptop".to_string()),
-                ("plat".to_string(), "linux".to_string()),
+                ("plat".to_string(), "1".to_string()),
                 ("caps".to_string(), "68".to_string()),
                 ("port".to_string(), "47820".to_string()),
             ]),

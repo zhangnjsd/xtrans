@@ -10,3 +10,4 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 sha2 = "0.11.0"
 thiserror.workspace = true
 tracing.workspace = true
+xtrans-engine = { path = "../xtrans-engine" }

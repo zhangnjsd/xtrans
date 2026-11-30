@@ -1,6 +1,7 @@
 //! Android-facing UniFFI API. Platform adapters own all Android I/O.
 
 mod engine;
+mod lan;
 mod protocol;
 
 #[derive(Clone, Copy, Debug)]
@@ -13,14 +14,14 @@ pub(crate) enum ConnectionState {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MobileError {
-    #[error("invalid input: {message}")]
-    InvalidInput { message: String },
-    #[error("protocol: {message}")]
-    Protocol { message: String },
-    #[error("I/O: {message}")]
-    Io { message: String },
-    #[error("storage: {message}")]
-    Storage { message: String },
+    #[error("invalid input: {detail}")]
+    InvalidInput { detail: String },
+    #[error("protocol: {detail}")]
+    Protocol { detail: String },
+    #[error("I/O: {detail}")]
+    Io { detail: String },
+    #[error("storage: {detail}")]
+    Storage { detail: String },
     #[error("engine is not running")]
     NotRunning,
     #[error("engine is busy")]
@@ -30,7 +31,7 @@ pub(crate) enum MobileError {
 impl From<uniffi::UnexpectedUniFFICallbackError> for MobileError {
     fn from(error: uniffi::UnexpectedUniFFICallbackError) -> Self {
         Self::Io {
-            message: error.reason,
+            detail: error.reason,
         }
     }
 }

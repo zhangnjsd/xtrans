@@ -117,7 +117,9 @@ impl RelayClient {
         .await
     }
 
-    pub async fn mailbox(&self) -> Result<Mailbox> {
+    /// Opens the mailbox. `device` names this device when the relay runs without tokens;
+    /// with a token the relay derives the identity from the `Authorization` header.
+    pub async fn mailbox_for(&self, device: [u8; 8]) -> Result<Mailbox> {
         let mut url = format!("{}/v1/ws", self.base);
         if url.starts_with("https:") {
             url.replace_range(..6, "wss:");
@@ -125,12 +127,11 @@ impl RelayClient {
             url.replace_range(..5, "ws:");
         }
         if let Some(token) = &self.token {
-            url.push_str(if url.contains('?') {
-                "&device="
-            } else {
-                "?device="
-            });
+            url.push_str("?device=");
             url.push_str(token);
+        } else {
+            url.push_str("?device=");
+            url.push_str(&hex(&device));
         }
         let mut request = url.into_client_request()?;
         if let Some(token) = &self.token {
@@ -143,6 +144,11 @@ impl RelayClient {
         }
         let (socket, _) = connect_async(request).await?;
         Ok(Mailbox { socket })
+    }
+
+    /// Opens the mailbox without naming a device; only useful when a token is configured.
+    pub async fn mailbox(&self) -> Result<Mailbox> {
+        self.mailbox_for([0; 8]).await
     }
 
     pub async fn rendezvous(&self, code: &str) -> Result<Rendezvous> {
@@ -179,9 +185,13 @@ impl RelayClient {
             .await
     }
 
-    pub async fn connect_mailbox_with_backoff(&self, backoff: &mut Backoff) -> Result<Mailbox> {
+    pub async fn connect_mailbox_with_backoff(
+        &self,
+        device: [u8; 8],
+        backoff: &mut Backoff,
+    ) -> Result<Mailbox> {
         loop {
-            match self.mailbox().await {
+            match self.mailbox_for(device).await {
                 Ok(mailbox) => {
                     backoff.reset();
                     return Ok(mailbox);
