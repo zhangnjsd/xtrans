@@ -1120,19 +1120,12 @@ async fn handle_frame<S: PeerSession>(
             // A re-offer of a transfer this peer is still receiving continues on
             // the receiver it has, so the `have` bitmap already reflects the
             // parts that arrived over the old link.
-            // A re-offer of a transfer this peer is still receiving continues on
-            // the receiver it has, so the `have` bitmap already reflects the
-            // parts that arrived over the old link.
-            if let Some(slot) = inbound_slot(ctx, session.peer_id(), tid) {
-                let accept = slot
-                    .blocking_lock()
-                    .as_ref()
-                    .map(Receiver::accept)
-                    .expect("unfinished receiver");
+            if let Some(accept) = inbound_accept(ctx, session.peer_id(), tid) {
                 Control(session)
                     .send(&Frame::new(TransferAccept::TYPE, msg::encode(&accept)?))
                     .await
                     .map_err(engine_error)?;
+                let slot = continuing_slot(ctx, session.peer_id(), tid).expect("checked above");
                 return receive_transfer(ctx, session, engine, deferred, slot).await;
             }
             let (receiver, accept) =
@@ -1177,7 +1170,18 @@ async fn receive_transfer<S: PeerSession>(
     deferred: &mut Vec<Frame>,
     slot: InboundSlot,
 ) -> Result<(), xtrans_lan::Error> {
-    let mut data = session.open_data(true).await?;
+    let data = session.open_data(true).await?;
+    receive_transfer_on(ctx, session, engine, deferred, slot, data).await
+}
+
+async fn receive_transfer_on<S: PeerSession>(
+    ctx: &Ctx,
+    session: &mut S,
+    engine: &mut Engine,
+    deferred: &mut Vec<Frame>,
+    slot: InboundSlot,
+    mut data: Box<dyn DataStream>,
+) -> Result<(), xtrans_lan::Error> {
     loop {
         // A resumed transfer whose parts all arrived earlier closes the data
         // stream at once; the verification message follows on the control stream.
@@ -1349,89 +1353,72 @@ async fn handle_outbound_reply<S: PeerSession>(
     }
     let accept: TransferAccept = msg::decode(&frame.body)?;
     let peer_id = session.peer_id();
-    let Some(mut out) = lease.lock().await.take() else {
-        return Ok(());
+    // The transfer streams from the lease, one batch at a time, so a session
+    // that takes the transfer over finds it there between batches.
+    let mut batch = {
+        let mut held = lease.lock().await;
+        let Some(out) = held.as_mut() else {
+            return Ok(());
+        };
+        if out.sender.tid() != accept.tid {
+            return Ok(());
+        }
+        out.sender.resume(accept).map_err(engine_error)?
     };
-    if out.sender.tid() != accept.tid {
-        *lease.lock().await = Some(out);
-        return Ok(());
-    }
-    let started = async {
-        let mut batch = out.sender.resume(accept).map_err(engine_error)?;
-        let mut data = session.open_data(false).await?;
-        loop {
-            // A session over a better link replaced the lease in the shared
-            // table; hand the rest of the file over instead of racing it.
-            if !holds_lease(ctx, &peer_id, lease) {
-                tracing::debug!(
-                    tid = out.sender.tid(),
-                    transport = session.transport(),
-                    "outbound transfer moved to another session"
-                );
-                return Ok::<(), xtrans_lan::Error>(());
-            }
-            for chunk in &batch {
-                data.send(&Frame::new(TransferData::TYPE, msg::encode(chunk)?))
-                    .await
-                    .map_err(engine_error)?;
+    let mut data = session.open_data(false).await?;
+    let result = loop {
+        // A session over a better link replaced the lease in the shared
+        // table; hand the rest of the file over instead of racing it.
+        if !holds_lease(ctx, &peer_id, lease) {
+            tracing::debug!(
+                transport = session.transport(),
+                "outbound transfer moved to another session"
+            );
+            break Ok::<(), xtrans_lan::Error>(());
+        }
+        for chunk in &batch {
+            data.send(&Frame::new(TransferData::TYPE, msg::encode(chunk)?))
+                .await
+                .map_err(engine_error)?;
+            let mut held = lease.lock().await;
+            if let Some(out) = held.as_mut() {
                 out.sender.acknowledge(chunk.idx).map_err(engine_error)?;
-            }
-            batch = out.sender.next_batch().map_err(engine_error)?;
-            if batch.is_empty() {
-                break;
             }
         }
         // A resumed transfer may have nothing left to send; end the stream so
         // the receiver stops waiting for chunks and reads the verification.
+        batch = {
+            let mut held = lease.lock().await;
+            let Some(out) = held.as_mut() else {
+                break Ok::<(), xtrans_lan::Error>(());
+            };
+            match out.sender.next_batch() {
+                Ok(next) => next,
+                Err(error) => break Err(engine_error(error)),
+            }
+        };
+        if batch.is_empty() {
+            break Ok::<(), xtrans_lan::Error>(());
+        }
+    };
+    if result.is_ok() {
         data.finish();
-        let end = out.sender.finish(1).map_err(engine_error)?;
+        let end = {
+            let mut held = lease.lock().await;
+            let Some(out) = held.as_mut() else {
+                return Ok(());
+            };
+            let end = out.sender.finish(1).map_err(engine_error)?;
+            out.ending = true;
+            end
+        };
         Control(session)
             .send(&Frame::new(TransferEnd::TYPE, msg::encode(&end)?))
             .await
             .map_err(engine_error)?;
-        out.ending = true;
-        Ok::<(), xtrans_lan::Error>(())
     }
-    .await;
-    match started {
-        Ok(()) => {
-            if holds_lease(ctx, &peer_id, lease) {
-                *lease.lock().await = Some(out);
-            } else {
-                hand_over(ctx, peer_id, lease, out).await;
-            }
-        }
-        // The record stays unfinished so a reconnect re-offers it.
-        Err(error) => {
-            *lease.lock().await = Some(out);
-            return Err(error);
-        }
-    }
-    Ok(())
+    result
 }
-
-/// Moves `out` to whichever lease the shared table names for `peer`.
-///
-/// Called by a session that stopped streaming because another session took the
-/// transfer over; the new session picks it up from the table on its next turn.
-async fn hand_over(ctx: &Ctx, peer: [u8; 8], from: &Lease, out: Outbound) {
-    // Clone the target lease and drop the table lock before awaiting its lock.
-    let target = match ctx.transfers.lock().unwrap().get(&peer) {
-        Some(ActiveTransfer::Outbound(target)) if !Arc::ptr_eq(target, from) => {
-            Some(target.clone())
-        }
-        _ => None,
-    };
-    if let Some(target) = target {
-        *target.lock().await = Some(out);
-        return;
-    }
-    ctx.transfers
-        .lock()
-        .unwrap()
-        .insert(peer, ActiveTransfer::Outbound(from.clone()));
-}
-
 /// True while the shared table still names this session's lease for `peer`.
 fn holds_lease(ctx: &Ctx, peer: &[u8; 8], lease: &Lease) -> bool {
     match ctx.transfers.lock().unwrap().get(peer) {
@@ -1469,19 +1456,30 @@ fn share_inbound(ctx: &Ctx, peer: [u8; 8], receiver: Receiver) -> InboundSlot {
     slot
 }
 
-/// The slot of the peer's unfinished inbound transfer of `tid`, if any.
-fn inbound_slot(ctx: &Ctx, peer: [u8; 8], tid: u64) -> Option<InboundSlot> {
+/// The slot of the peer's unfinished inbound transfer of `tid`, if it is not
+/// locked by the session that is still receiving into it.
+fn idle_inbound_slot(ctx: &Ctx, peer: [u8; 8], tid: u64) -> Option<InboundSlot> {
     let transfer = ctx.transfers.lock().unwrap().get(&peer).cloned()?;
-    match transfer {
-        ActiveTransfer::Inbound(slot) => {
-            let held = slot.blocking_lock();
-            (held.as_ref().is_some_and(|receiver| {
-                receiver.tid() == tid && receiver.bytes_done() < receiver.size()
-            }))
-            .then(|| slot.clone())
-        }
-        ActiveTransfer::Outbound(_) => None,
-    }
+    let ActiveTransfer::Inbound(slot) = transfer else {
+        return None;
+    };
+    let held = slot.try_lock().ok()?;
+    held.as_ref()
+        .is_some_and(|receiver| receiver.tid() == tid && receiver.bytes_done() < receiver.size())
+        .then(|| slot.clone())
+}
+
+/// The `have` bitmap the old receiver accumulated, for the accept on a new link.
+fn inbound_accept(ctx: &Ctx, peer: [u8; 8], tid: u64) -> Option<TransferAccept> {
+    let slot = idle_inbound_slot(ctx, peer, tid)?;
+    let held = slot.try_lock().ok()?;
+    held.as_ref().map(Receiver::accept)
+}
+
+/// The slot named by `inbound_accept`, handed to `receive_transfer` without a
+/// second lookup racing another session.
+fn continuing_slot(ctx: &Ctx, peer: [u8; 8], tid: u64) -> Option<InboundSlot> {
+    idle_inbound_slot(ctx, peer, tid)
 }
 
 /// A new session continues an inbound transfer the previous one left unfinished:
@@ -1499,17 +1497,18 @@ async fn resume_inbound<S: PeerSession>(
     let ActiveTransfer::Inbound(slot) = transfer else {
         return Ok(());
     };
-    let unfinished = slot.try_lock().ok().is_some_and(|held| {
-        held.iter()
-            .any(|receiver| receiver.bytes_done() < receiver.size())
-    });
-    if !unfinished {
-        return Ok(());
-    }
-    let accept = slot.blocking_lock().as_ref().map(Receiver::accept);
+    // A slot another session still holds is not ours to continue; that
+    // session reports the transfer when its link fails.
+    let accept = slot
+        .try_lock()
+        .ok()
+        .and_then(|held| held.as_ref().map(Receiver::accept));
     let Some(accept) = accept else {
         return Ok(());
     };
+    if accept.tid == 0 {
+        return Ok(());
+    }
     tracing::debug!(
         tid = accept.tid,
         transport = session.transport(),
@@ -1519,8 +1518,25 @@ async fn resume_inbound<S: PeerSession>(
         .send(&Frame::new(TransferAccept::TYPE, msg::encode(&accept)?))
         .await
         .map_err(engine_error)?;
-    receive_transfer(ctx, session, engine, deferred, slot).await
+    // A sender that still holds the transfer opens its stream at once. A
+    // sender that restarted does not know this accept: it re-offers, and that
+    // offer takes over in `handle_frame` once this wait gives up.
+    match tokio::time::timeout(RESUME_GRACE, session.open_data(true)).await {
+        Ok(Ok(data)) => receive_transfer_on(ctx, session, engine, deferred, slot, data).await,
+        Ok(Err(error)) => Err(error),
+        Err(_) => {
+            tracing::debug!(
+                tid = accept.tid,
+                "no data stream followed the resume; waiting for an offer"
+            );
+            Ok(())
+        }
+    }
 }
+
+/// How long a resumed receiver waits for the sender's data stream before it
+/// goes back to serving the control stream.
+const RESUME_GRACE: Duration = Duration::from_secs(3);
 
 /// One live peer connection. LAN sessions are QUIC-backed; BLE sessions run
 /// the same Noise session over a GATT link.

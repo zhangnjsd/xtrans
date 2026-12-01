@@ -32,7 +32,7 @@ def main() -> int:
     a = Daemon(root / "a")
     b = Daemon(root / "b")
     try:
-        b.call("update_settings", receive_dir=str(root / "b" / "inbox"))
+        b.call("update_settings", receive_dir=str(root / "b" / "inbox"), auto_accept=True)
         listen_b = wait_for(b, lambda s: s["listen"], "B listen addresses")[1][-1]
         a.call("pair", address=listen_b)
         req_a = wait_for(a, lambda s: s["pairing"], "A pairing request")[1]
@@ -46,19 +46,20 @@ def main() -> int:
         big = root / "big.bin"
         big.write_bytes(os.urandom(48 * 1024 * 1024))
         a.call("send_files", peer_id=req_a["peer_id"], paths=[str(big)])
-        # Drop B mid-receive. The script cannot see every chunk, so it watches the
-        # `.part` file on disk instead of polling the snapshot.
+        # Drop A, the sender, mid-receive. B's session then fails while its
+        # receiver still sits in the shared table; the session B opens after A
+        # returns must continue that receiver instead of starting a new one.
         part = root / "b" / "inbox" / "big.bin.part"
         deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline and (not part.exists() or part.stat().st_size < 1024 * 1024):
+        while time.monotonic() < deadline and not part.exists():
             time.sleep(0.02)
         assert part.exists(), f"{part} never appeared"
-        b.kill()
-        b.log = open(b.dir.with_suffix(".log"), "a")
-        b.start()
+        a.kill()
+        wait_for(b, lambda s: not [p for p in s["peers"] if p["online"]], "B sees A offline", timeout=45.0)
+        a.log = open(a.dir.with_suffix(".log"), "a")
+        a.start()
         listen_a = a.call("get_state")["listen"][-1]
         b.call("connect", address=listen_a, peer_id=req_b["peer_id"])
-
         tid = wait_for(
             b,
             lambda s: [t["id"] for t in s["transfers"] if t["name"] == "big.bin"],
@@ -73,9 +74,9 @@ def main() -> int:
         )[1][0]
         final = Path(done)
         assert final.read_bytes() == big.read_bytes(), "resumed file content differs"
-        log = (b.dir / "daemon" / "xtrans.log").read_text() if (b.dir / "daemon" / "xtrans.log").exists() else b.dir.with_suffix(".log").read_text()
+        log = b.dir.with_suffix(".log").read_text()
         assert "continuing inbound transfer on a new session" in log, "B never announced a resume on the new session"
-        print(f"transfer continued across B's session replacement OK: {final.name} {final.stat().st_size} bytes")
+        print(f"transfer migrated onto B's new session OK: {final.name} {final.stat().st_size} bytes")
         return 0
     finally:
         a.stop()
