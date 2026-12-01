@@ -7,6 +7,7 @@ import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
 import android.content.Context
 import android.os.ParcelUuid
+import android.util.Log
 import uniffi.xtrans.MobileException
 import uniffi.xtrans.PlatformGattServer
 import java.util.UUID
@@ -17,21 +18,27 @@ class AndroidPlatformGattServer(private val context: Context) : PlatformGattServ
     private val manager = context.getSystemService(BluetoothManager::class.java)
     private var server: BluetoothGattServer? = null
     private var info = ByteArray(0)
-    private var mtu = 23
     private val devices = ConcurrentHashMap<String, BluetoothDevice>()
-    private val reassembly = ConcurrentHashMap<String, BleFragments.Reassembler>()
-    var onFrame: (String, ByteArray) -> Unit = { _, _ -> }
+    private val mtus = ConcurrentHashMap<String, Int>()
+    /** One GATT write: the central's address, the channel (0 CTRL, 1 DATA, 2 CREDIT), the bytes, and the ATT MTU. */
+    var onPacket: (String, Int, ByteArray, Int) -> Unit = { _, _, _, _ -> }
+    var onDisconnect: (String) -> Unit = { _ -> }
 
     private val callback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) devices[device.address] = device
-            else {
-                devices.remove(device.address)
-                reassembly.remove(device.address)
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                devices[device.address] = device
+                mtus[device.address] = 23
+            } else if (devices.remove(device.address) != null) {
+                mtus.remove(device.address)
+                onDisconnect(device.address)
             }
         }
 
-        override fun onMtuChanged(device: BluetoothDevice, newMtu: Int) { mtu = newMtu.coerceIn(23, 517) }
+        override fun onMtuChanged(device: BluetoothDevice, newMtu: Int) {
+            mtus[device.address] = newMtu.coerceIn(23, 517)
+            Log.d(TAG, "mtu changed ${device.address} -> $newMtu")
+        }
 
         override fun onCharacteristicReadRequest(device: BluetoothDevice, requestId: Int, offset: Int, characteristic: BluetoothGattCharacteristic) {
             if (characteristic.uuid != INFO || offset > info.size) {
@@ -42,12 +49,16 @@ class AndroidPlatformGattServer(private val context: Context) : PlatformGattServ
         }
 
         override fun onCharacteristicWriteRequest(device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic, preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray) {
-            if (characteristic.uuid == CTRL) {
-                runCatching { onFrame(device.address, value) }
-            } else if (characteristic.uuid == DATA) {
-                runCatching { reassembly.getOrPut(device.address) { BleFragments.Reassembler() }.push(value) }
-                    .onSuccess { frame -> if (frame != null) onFrame(device.address, frame) }
-                    .onFailure { reassembly.remove(device.address) }
+            // Fragments are handed to Rust untouched; reassembly happens there.
+            val channel = when (characteristic.uuid) {
+                CTRL -> 0
+                DATA -> 1
+                CREDIT -> 2
+                else -> null
+            }
+            if (channel != null) {
+                val mtu = mtus[device.address] ?: 23
+                runCatching { onPacket(device.address, channel, value, mtu) }
             }
             if (responseNeeded) server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
         }
@@ -76,14 +87,22 @@ class AndroidPlatformGattServer(private val context: Context) : PlatformGattServ
         manager.adapter.bluetoothLeAdvertiser?.startAdvertising(settings, data, advertiseCallback)
     }
 
-    override fun send(peerId: String, frame: ByteArray) {
+    override fun sendFragment(peerId: String, ctrl: Boolean, fragment: ByteArray) {
         val device = devices[peerId] ?: throw MobileException.InvalidInput("unknown Bluetooth peer")
         val gatt = server ?: throw MobileException.Io("GATT server is not running")
-        BleFragments.pack(frame, mtu).forEach { fragment ->
-            val characteristic = gatt.getService(SERVICE).getCharacteristic(DATA)
-            characteristic.value = fragment
-            if (!gatt.notifyCharacteristicChanged(device, characteristic, false)) throw MobileException.Io("GATT notification queue is full")
-        }
+        val characteristic = gatt.getService(SERVICE).getCharacteristic(if (ctrl) CTRL else DATA)
+            ?: throw MobileException.Io("xtrans GATT service is missing")
+        characteristic.value = fragment
+        // Android rejects a notification above ATT_MTU - 3; the fragmenter on the Rust
+        // side is sized from the same value, so a mismatch is a bug to expose, not absorb.
+        val mtu = mtus[peerId] ?: 23
+        if (fragment.size > mtu - 3) throw MobileException.Io("fragment ${fragment.size} bytes exceeds MTU $mtu")
+        if (!gatt.notifyCharacteristicChanged(device, characteristic, false)) throw MobileException.Io("GATT notification queue is full")
+    }
+
+    override fun disconnect(peerId: String) {
+        val device = devices[peerId] ?: return
+        server?.cancelConnection(device)
     }
 
     override fun notifyCredit(peerId: String, credits: UShort) {
@@ -98,13 +117,22 @@ class AndroidPlatformGattServer(private val context: Context) : PlatformGattServ
         server?.close()
         server = null
         devices.clear()
-        reassembly.clear()
+        mtus.clear()
     }
 
     fun close() = stop()
-    private val advertiseCallback = object : AdvertiseCallback() {}
+    private val advertiseCallback = object : AdvertiseCallback() {
+        override fun onStartFailure(errorCode: Int) {
+            Log.w(TAG, "advertising failed: $errorCode")
+        }
+
+        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+            Log.i(TAG, "advertising started")
+        }
+    }
 
     companion object {
+        private const val TAG = "XtransGatt"
         private fun uuid(suffix: String) = UUID.fromString("8f1e$suffix-3f8a-4b2c-9d31-6c5e7b0a1d11")
         val SERVICE = uuid("0001")
         val CTRL = uuid("0002")

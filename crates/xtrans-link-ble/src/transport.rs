@@ -93,6 +93,17 @@ impl<I: PacketIo> BleLink<I> {
         Ok(())
     }
 
+    /// Ingests every pending notification and replenishes credits, but
+    /// leaves reassembled frames in the queue for the next read.
+    pub async fn pump_credits(&mut self) -> Result<()> {
+        while let Ok(notification) = self.incoming.try_recv() {
+            if let Some(credits) = self.ingest(notification, Instant::now())? {
+                self.io.replenish(credits).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn receive_one(&mut self) -> Result<()> {
         let notification = self.incoming.recv().await.ok_or(Error::Closed)?;
         if let Some(credits) = self.ingest(notification, Instant::now())? {

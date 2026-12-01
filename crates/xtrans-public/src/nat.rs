@@ -67,6 +67,18 @@ impl CandidateMessage {
             },
         }
     }
+
+    /// The same plan for the other side, keyed by the token the offerer chose.
+    pub fn answer(
+        local_id: [u8; 8],
+        peer_id: [u8; 8],
+        candidates: Vec<Candidate>,
+        token: [u8; 8],
+    ) -> Self {
+        let mut plan = Self::new(local_id, peer_id, candidates);
+        plan.token = token;
+        plan
+    }
 }
 
 #[derive(Debug, Clone)]

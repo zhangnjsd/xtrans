@@ -7,7 +7,9 @@
 
 ## 0. Current State
 
-Assessed on 2026-11-29.
+Assessed on 2026-11-29; progress updated on 2026-11-30.
+
+Status (2026-11-30): M0, M1, M2, M4, and the routing and diagnostics parts of M5 are implemented and verified on this host (`scripts/smoke_daemon.py` covers pairing, clipboard, files, decline, resume, relay fallback, transport locks, rendezvous pairing, and routing decisions; `crates/xtrans-link-p2p/tests/punch_loopback.rs` covers the P2P probes and session on loopback). NAT traversal through a real NAT and the `nftables` acceptance setup are not verified here. M3 is implemented and its pairing was verified against a physical phone; data transfer over BLE is not yet verified on the device. M5 lacks migration and the Windows branch. M6 has a working client whose LAN and BLE pairing were verified against the daemon; clipboard and file exchange with the phone are still open.
 
 | Location | Contents | Action |
 |----------|----------|--------|
@@ -109,15 +111,15 @@ Versions verified with `cargo search` on 2026-11-29.
 
 This phase contains no I/O, and all logic is unit-testable.
 
-- [ ] Convert to a Cargo workspace and create the skeleton crates listed in §1, initially leaving `xtrans-link-p2p` as an empty module.
-- [ ] Implement `xtrans-proto`:
+- [x] Convert to a Cargo workspace and create the skeleton crates listed in §1, initially leaving `xtrans-link-p2p` as an empty module. All crates exist except `xtrans-link-p2p`, which stays empty until M4.
+- [x] Implement `xtrans-proto`:
   - Frame encoding and decoding using `Frame { type, body }`, including `MAX_FRAME_*` validation and skipping unknown types.
   - Message structures and CBOR round trips: §5 defines 20 messages. Start with the subset required for text and files: `HELLO/ACK/ERROR/PING/PONG/CLIP_PUSH/CLIP_ACK/TRANSFER_*` and `BLE_CREDIT`.
   - Constants and capability flags, represented by the `Caps` bitflags, plus the error code enum.
-- [ ] `xtrans-core::store`: SQLite schema from DESIGN §9, including a migration framework based on `user_version`.
-- [ ] `xtrans-core::trust`: Identity generation and loading with 0600 permissions; `device_id` calculation and display formatting.
-- [ ] `apps/xtransd`: `clap` subcommand skeleton with `run/--headless/--pair/--config/--relay`; initialize logging and reserve single-instance handling.
-- [ ] Tests: encoding and decoding round trips, rejection of invalid frames, and skipping unknown types; no warnings from `cargo clippy -D warnings`.
+- [x] `xtrans-core::store`: SQLite schema from DESIGN §9, including a migration framework based on `user_version`.
+- [x] `xtrans-core::trust`: Identity generation and loading with 0600 permissions; `device_id` calculation and display formatting.
+- [x] `apps/xtransd`: `clap` subcommand skeleton with `run/--headless/--pair/--config/--relay`; initialize logging and reserve single-instance handling. Pairing is a tray action (`Pair with a new device…`) that sends a `pair` command over the IPC socket instead of a `--pair` flag.
+- [x] Tests: encoding and decoding round trips, rejection of invalid frames, and skipping unknown types; no warnings from `cargo clippy -D warnings`.
 
 Acceptance: all `cargo test` tests pass; `xtransd --headless` starts, stops, and prints the identity fingerprint; `xtransd --print-config` outputs the default configuration.
 
@@ -127,12 +129,12 @@ Acceptance: all `cargo test` tests pass; `xtransd --headless` starts, stops, and
 
 This phase handles clipboard text only and uses two local instances for verification.
 
-- [ ] `link-lan`: QUIC server and client using `quinn`, self-signed certificates, and SPKI fingerprint validation; control-stream frame exchange and `PING/PONG`.
-- [ ] `session`: `Noise_XX` for initial connections and `Noise_KK` for reconnections, with the prologue bound to the transport type; SAS derivation and calculation.
-- [ ] `trust`: Pairing flow. The terminal version prints the SAS and asks the user to confirm with `y/n`, then writes the result to SQLite.
-- [ ] `clip`: Read and write text with `arboard`; prevent loops with `applied_hash` and 3-second oscillation suppression.
-- [ ] `engine`: Single-peer session orchestration, clipboard push and pull, `CLIP_ACK` handling, and history persistence.
-- [ ] Integration test: Exchange text between two local instances using different `--config` directories and ports 47820/47821; assert database and clipboard state on both sides.
+- [x] `link-lan`: QUIC server and client using `quinn`, self-signed certificates, and SPKI fingerprint validation; control-stream frame exchange and `PING/PONG`.
+- [x] `session`: `Noise_XX` for initial connections and `Noise_KK` for reconnections, with the prologue bound to the transport type; SAS derivation and calculation. The handshake lives in `xtrans-session` and is shared with BLE and the relay.
+- [x] `trust`: Pairing flow. The terminal version prints the SAS and asks the user to confirm with `y/n`, then writes the result to SQLite. The daemon shows the SAS in the tray menu and the Android app in a dialog, both writing the result to SQLite.
+- [x] `clip`: Read and write text with `arboard`; prevent loops with `applied_hash` and 3-second oscillation suppression.
+- [x] `engine`: Single-peer session orchestration, clipboard push and pull, `CLIP_ACK` handling, and history persistence. The daemon runs one engine per peer task; `xtrans-engine` tests cover the clipboard and file state machines.
+- [x] Integration test: Exchange text between two local instances using different `--config` directories and ports 47820/47821; assert database and clipboard state on both sides.
 
 Acceptance: Run one instance in each of two terminals. Copying on A updates B's clipboard, and a subsequent change on B updates A, with no loops or duplicate entries.
 
@@ -151,10 +153,11 @@ Acceptance: Files can be selected and sent from the tray menu, progress appears 
 ### M3: BLE Transport
 
 - [x] `link-ble` desktop side: Scan filtered by Service UUID, connect, request MTU, subscribe to `CTRL/DATA`, and read capabilities from `INFO`.
-- [x] BLE fragmentation and reassembly per §6.2; `BLE_CREDIT` flow control per §6.3.
+- [x] BLE fragmentation and reassembly per §6.2; `BLE_CREDIT` flow control per §6.3. The receiver replenishes credit at a low-water mark instead of a fixed batch boundary; the batch rule deadlocked the first physical pairing (see PROTOCOL §5.2).
 - [x] Session reuse: Run the same `Noise` and frame layers over BLE with `transport_tag = 0x01`. The session core lives in `xtrans-session` and is shared by the QUIC and BLE links; `xtrans-link-ble` tests run an `XX` handshake, `HELLO`, and `PING/PONG` over a paired mock link at MTU 23.
 - [x] Capacity policy: Text ≤ 32 KiB, images ≤ 64 KiB, and files ≤ 256 KiB. `xtransd` checks the limits before sending over BLE and logs `TooLarge`; switching transports is handled by routing (M5). WebP degradation is not implemented; oversized images are skipped.
-- [x] Verification without a physical device: `xtrans-link-ble` unit tests cover fragmentation, credit flow control, and a full session over a paired mock link. The three size cases and throughput on a physical device are still open.
+- [x] Verification without a physical device: `xtrans-link-ble` unit tests cover fragmentation, credit flow control, and a full session over a paired mock link.
+- [x] Physical verification (2026-11-30, OnePlus PHZ110 / Android 16): the desktop scanned, the `XX` handshake ran over GATT with matching SAS on both screens, and after confirmation the `HELLO` exchange completed, so the daemon listed the phone as online over `ble`. Clipboard and file transfer over the physical link, the three size cases, and throughput are still open.
 
 Acceptance: With Wi-Fi disabled, copying text on the phone updates the desktop clipboard; copying a 64 KiB image on the desktop makes it available on the phone.
 
@@ -162,11 +165,11 @@ Acceptance: With Wi-Fi disabled, copying text on the phone updates the desktop c
 
 This milestone includes public-network NAT traversal and requires more work than the other phases; M5 and M6 shift accordingly.
 
-- [ ] `link-p2p`: QUIC direct connections to known addresses by reusing `link-lan`, plus `P2P_ADDR` signaling. Desktop hotspot guidance uses `nmcli` prompts and NetworkManager detection.
-- [ ] Candidate collection: Obtain srflx candidates from a self-hosted STUN server, enumerate local interfaces for host candidates, then merge and sort by priority.
-- [ ] Candidate exchange: `P2P_CANDIDATES` messages and `token` generation, exchanged over an established link or relay mailbox, with at most 8 candidates.
-- [ ] NAT traversal: Use `socket2` to bind reusable UDP sockets. Both ends probe peer candidates simultaneously at 250 ms intervals; establish QUIC on the successful socket.
-- [ ] Failure detection and fallback: Fail after 3 s, or immediately upon detecting symmetric NAT when two STUN responses report different mapped ports. Switch directly to relay without retrying in the same session.
+- [x] `link-p2p`: QUIC direct connections by reusing `link-lan`: `crates/xtrans-link-p2p` turns a punched UDP socket into a QUIC endpoint and runs the same `Session` (KK with `transport_tag` 0x03) through `Session::reconnect_p2p` / `accept_p2p`. `P2P_CANDIDATES` rides an existing relay session. `P2P_ADDR` signaling, hotspot guidance, and NetworkManager detection are not built.
+- [x] Candidate collection: `PunchSocket::gather` collects host candidates from `host_candidates()` and srflx candidates through `StunClient` (servers from `stun_servers` in the config; a self-hosted server can be listed), then sorts by priority and keeps at most 8.
+- [x] Candidate exchange: `P2P_CANDIDATES` (0x61) with a random 8-byte `token` and a role derived from the device ids; the daemon sends the offer through the relay session (`NetEvent::RelaySend`) and the peer answers the same way with `CandidateMessage::answer`.
+- [x] NAT traversal: `PunchSocket::bind` uses `socket2` with `SO_REUSEADDR`; both ends probe every 250 ms (`PUNCH_WINDOW` 3 s) and hand the socket that answered to QUIC. `tests/punch_loopback.rs` proves the probes and a full session on loopback; traversal through a real NAT is not verified on this host.
+- [x] Failure detection and fallback: `CandidateSet::check` returns `Error::SymmetricNat` when two STUN servers report different mapped ports; the probe window is 3 s. On either error the daemon logs "direct connection unavailable" and opens a relay session for the same send, with no retry in that session.
 - [x] `apps/xtrans-relay`: Axum server providing blob storage and retrieval, TTL cleanup, quotas, WebSocket mailbox, and rendezvous. The daemon pairs through a rendezvous slot with a six-character code: both sides show the same SAS, the certificate is presented inside the Noise channel and signed over the handshake hash, and the new peer joins the relay sessions on confirmation.
 - [x] `link-relay` client: Upload and download, `RELAY_NOTIFY` push. The daemon keeps one mailbox connection per relay (`RelayHub`) and opens a store-and-forward session per trusted peer.
 - [x] Encryption: `XChaCha20-Poly1305` and HKDF per PROTOCOL §9.1; AAD binds both IDs and the expiration time.
@@ -179,20 +182,20 @@ Acceptance: Use `nftables` to create port-restricted cone NAT and symmetric NAT 
 - [x] `routing`: `LinkProfile` collection, scoring, and hysteresis per DESIGN §6.2. Every outbound decision is written to the `routing_log` table (chosen transport, per-candidate scores and reasons, rule hit). The daemon uses fixed link estimates for now (LAN 50 MiB/s and 5 ms, relay 2 MiB/s and 100 ms); measured RTT and throughput are not implemented.
 - [x] Manual transport locking and tray menu overrides: Automatic, LAN only, Direct only, Relay only, and BLE only. A locked transport that is unavailable refuses the send with the routing reason in the tray diagnostics; it never falls back silently. "Direct only" drops relay and BLE from the candidate set.
 - [ ] Mid-transfer transport migration per PROTOCOL §8.4.
-- [ ] Windows branches: `tray-icon` path, path and permission adaptations, and `cargo check --target x86_64-pc-windows-gnu` in CI.
+- [ ] Windows branches: `tray-icon` path, path and permission adaptations, and `cargo check --target x86_64-pc-windows-gnu` in CI. Not started: this host has no Windows machine and no mingw-w64 toolchain, so the C dependencies (`ring`, `aws-lc-sys`, `libsqlite3-sys`) cannot be cross-compiled here and a `tray-icon` branch could not be verified. The `x86_64-pc-windows-gnu` target is installed; the cross check stops at the first C build script.
 - [x] Notifications and diagnostics: Routing decisions go to the log and the database, the tray's Diagnostics submenu lists the five newest decisions with per-candidate scores, the last rejection reason is shown in the same submenu, and the export writes the redacted snapshot (no keys or file contents). Per-transfer throughput records are not implemented.
 
 Acceptance: Automatically switch from BLE to LAN within 10 seconds after Wi-Fi is enabled and complete the transfer; after locking "LAN only" in settings, do not fall back to another transport.
 
 ### M6: Native Android Client
 
-- [ ] `android-native/`: Gradle + Compose project; delete the `android/` Flutter scaffold.
-- [ ] Install the NDK and compile `xtrans-mobile` with `cargo-ndk` for targets including `aarch64-linux-android`; include artifacts in `jniLibs`.
-- [ ] `xtrans-mobile` UniFFI facade: Engine start and stop, event callbacks, clipboard read and write interfaces, GATT server callbacks, and NSD callbacks.
-- [ ] Kotlin adapters: `PlatformClipboard`, `PlatformNsd`, `PlatformGattServer`, and `PlatformWifiP2p`.
-- [ ] UI: Home page with connection state, device list, clipboard toggle, auto-receive toggle, and transfer progress; pairing confirmation page with SAS digits and confirm/cancel actions; first-run permission and battery whitelist guidance. Do not implement a separate settings page.
-- [ ] Foreground service, notification channels, and permission request flow per DESIGN §11.3.
-- [ ] Encoding symmetry test: Encode in Rust and round-trip decode on the JVM in Kotlin.
+- [x] `android-native/`: Gradle + Compose project; the `android/` Flutter scaffold is deleted.
+- [x] Install the NDK and compile `xtrans-mobile` with `cargo-ndk` for targets including `aarch64-linux-android`; include artifacts in `jniLibs`. `android-native/build-bindings.sh` builds the three ABIs, strips them, and regenerates the UniFFI Kotlin bindings.
+- [x] `xtrans-mobile` UniFFI facade: Engine start and stop, event callbacks, clipboard read and write interfaces, GATT server callbacks, and NSD callbacks.
+- [x] Kotlin adapters: `PlatformClipboard`, `PlatformNsd`, `PlatformGattServer`, and `PlatformWifiP2p`. NSD resolutions arrive on a `SharedFlow`, so a service that is resolved again after a desktop restart still triggers a dial; every engine call leaves the Android main thread.
+- [x] UI: Home page with connection state, device list, clipboard toggle, auto-receive toggle, and transfer progress; pairing confirmation page with SAS digits and confirm/cancel actions; first-run permission and battery whitelist guidance. Do not implement a separate settings page. The receive folder is chosen through the system directory picker; there is no separate settings page.
+- [x] Foreground service, notification channels, and permission request flow per DESIGN §11.3.
+- [x] Encoding symmetry test: Encode in Rust and round-trip decode on the JVM in Kotlin. `android-native/core/src/test/java/org/xtrans/core/EncodingSymmetryTest.kt` runs against the host build of `libxtrans_mobile.so` (`gradle :core:testReleaseUnitTest`); it covers the `CLIP_PUSH` round trip, BLE fragment headers at MTU 23, and the rejection of a tampered frame.
 
 Acceptance: A physical phone and desktop exchange text, images, and files over BLE, LAN, and direct connections.
 

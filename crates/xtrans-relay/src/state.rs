@@ -137,7 +137,7 @@ impl AppState {
                 ..Rendezvous::default()
             },
         );
-        inner.codes.insert(code, slot.clone());
+        inner.codes.insert(code.clone(), slot.clone());
         Ok(("wait", slot))
     }
 

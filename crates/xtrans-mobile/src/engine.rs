@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use xtrans_core::identity::Identity;
 use xtrans_core::store::{ItemRecord, Store};
+use xtrans_engine::{CHUNK_SIZE, ChunkSource, Chunker, EngineError, Receiver, Sender};
 use xtrans_lan::TrustedPeer;
+use xtrans_link_ble::Channel;
 use xtrans_proto::consts::{Caps, INLINE_CLIP_THRESHOLD, MAX_FRAME_BLE, PROTOCOL_VERSION};
 use xtrans_proto::frame::Frame;
 use xtrans_proto::msg::{self, ByteString, ClipKind, ClipPush, Platform};
@@ -30,6 +32,17 @@ pub(crate) struct FileChunk {
     pub transfer_id: u64,
     pub index: u32,
     pub data: Vec<u8>,
+}
+
+/// Fields of a decoded `CLIP_PUSH` frame, exposed so the JVM encoding test can
+/// compare what Kotlin receives with what Rust produced.
+#[derive(Clone, Debug)]
+pub(crate) struct DecodedClip {
+    pub content: Vec<u8>,
+    pub mime: String,
+    pub timestamp_ms: u64,
+    pub req: u32,
+    pub sha256: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -117,9 +130,39 @@ pub(crate) struct IncomingFile {
 
 pub(crate) trait PlatformFileStore: Send + Sync {
     fn read_chunk(&self, path: String, offset: u64, length: u32) -> Result<Vec<u8>, MobileError>;
-    fn begin(&self, offer: IncomingFile) -> Result<(), MobileError>;
-    fn write_chunk(&self, transfer_id: u64, index: u32, data: Vec<u8>) -> Result<(), MobileError>;
-    fn finish(&self, transfer_id: u64, success: bool) -> Result<(), MobileError>;
+    fn receive_dir(&self) -> Result<String, MobileError>;
+    fn commit(&self, path: String, name: String) -> Result<(), MobileError>;
+}
+
+/// Reads an outbound document through the platform file store.
+struct DocumentSource {
+    files: Arc<dyn PlatformFileStore>,
+    path: String,
+    size: u64,
+}
+
+impl ChunkSource for DocumentSource {
+    fn len(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&self, offset: u64, data: &mut [u8]) -> Result<(), EngineError> {
+        let mut done = 0;
+        while done < data.len() {
+            let take = (data.len() - done).min(CHUNK_SIZE as usize) as u32;
+            let bytes = self
+                .files
+                .read_chunk(self.path.clone(), offset + done as u64, take)
+                .map_err(|error| EngineError::Peer(error.to_string()))?;
+            let count = bytes.len();
+            if count == 0 || done + count > data.len() {
+                return Err(EngineError::InvalidTransfer("document ended early".into()));
+            }
+            data[done..done + count].copy_from_slice(&bytes);
+            done += count;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) trait MobileEventListener: Send + Sync {
@@ -139,8 +182,15 @@ pub(crate) trait PlatformNsd: Send + Sync {
 
 pub(crate) trait PlatformGattServer: Send + Sync {
     fn start(&self, info_cbor: Vec<u8>) -> Result<(), MobileError>;
-    fn send(&self, peer_id: String, frame: Vec<u8>) -> Result<(), MobileError>;
+    /// Sends one fragment; `ctrl` picks the control characteristic, otherwise data.
+    fn send_fragment(
+        &self,
+        peer_id: String,
+        ctrl: bool,
+        fragment: Vec<u8>,
+    ) -> Result<(), MobileError>;
     fn notify_credit(&self, peer_id: String, credits: u16) -> Result<(), MobileError>;
+    fn disconnect(&self, peer_id: String);
     fn stop(&self);
 }
 
@@ -157,8 +207,14 @@ struct EngineState {
     applied_hashes: HashSet<[u8; 32]>,
     peers: HashMap<String, String>,
     pairing: HashMap<String, String>,
-    outgoing: HashMap<u64, (String, FileOffer)>,
-    incoming: HashMap<u64, IncomingFile>,
+    // Addresses resolved through NSD, kept across session drops so a restart
+    // or a reconnect attempt can dial without waiting for a new resolution.
+    discovered: HashMap<String, std::net::SocketAddr>,
+    outgoing: HashMap<u64, String>,
+    incoming: HashMap<u64, xtrans_proto::msg::TransferOffer>,
+    /// Outbound chunkers, kept until the peer accepts the offer.
+    senders: HashMap<u64, Sender>,
+    receivers: HashMap<u64, Receiver>,
     next_transfer: u64,
 }
 
@@ -173,8 +229,10 @@ pub(crate) struct EngineCore {
     self_weak: Weak<EngineCore>,
     device_name: String,
     lan_port: u16,
+    data_dir: std::path::PathBuf,
     runtime: tokio::runtime::Runtime,
     lan: Mutex<Option<Arc<tokio::sync::Mutex<crate::lan::Lan>>>>,
+    ble: Mutex<Option<Arc<crate::ble::Ble>>>,
     store: Mutex<Store>,
     listener: Arc<dyn MobileEventListener>,
     clipboard: Arc<dyn PlatformClipboard>,
@@ -221,8 +279,10 @@ impl MobileEngine {
             self_weak: weak.clone(),
             device_name: config.device_name.clone(),
             lan_port: config.lan_port,
+            data_dir: root.to_path_buf(),
             runtime,
             lan: Mutex::new(None),
+            ble: Mutex::new(None),
             store: Mutex::new(store),
             listener: listener.into(),
             clipboard: clipboard.into(),
@@ -238,8 +298,11 @@ impl MobileEngine {
                 applied_hashes: HashSet::new(),
                 peers: HashMap::new(),
                 pairing: HashMap::new(),
+                discovered: HashMap::new(),
                 outgoing: HashMap::new(),
                 incoming: HashMap::new(),
+                senders: HashMap::new(),
+                receivers: HashMap::new(),
                 next_transfer: 1,
             }),
         });
@@ -248,6 +311,14 @@ impl MobileEngine {
 
     pub fn device_id(&self) -> String {
         self.core.identity.display_id().to_string()
+    }
+
+    pub fn ble_packet(&self, peer_id: String, channel: u8, fragment: Vec<u8>, att_mtu: u16) {
+        self.core.ble_packet(peer_id, channel, fragment, att_mtu);
+    }
+
+    pub fn ble_disconnected(&self, peer_id: String) {
+        self.core.ble_disconnected(&peer_id);
     }
 
     pub fn start(&self) -> Result<(), MobileError> {
@@ -296,10 +367,6 @@ impl MobileEngine {
 
     pub fn accept_file(&self, transfer_id: u64, accepted: bool) -> Result<(), MobileError> {
         self.core.accept_file(transfer_id, accepted)
-    }
-
-    pub fn file_chunk(&self, transfer_id: u64, index: u32) -> Result<Vec<u8>, MobileError> {
-        self.core.file_chunk(transfer_id, index)
     }
 }
 
@@ -385,9 +452,21 @@ impl EngineCore {
                 self.identity.clone(),
                 self.device_name.clone(),
                 Platform::Android,
+                &self.data_dir.join("trust.db"),
                 event_tx,
             )?
         };
+        let ble = {
+            let _guard = self.runtime.enter();
+            crate::ble::Ble::new(
+                self.identity.clone(),
+                lan.profile().clone(),
+                lan.trust().clone(),
+                lan.events().clone(),
+                self.runtime.handle().clone(),
+            )
+        };
+        *self.ble.lock().unwrap_or_else(|p| p.into_inner()) = Some(ble);
         let lan = Arc::new(tokio::sync::Mutex::new(lan));
         *self.lan.lock().unwrap_or_else(|p| p.into_inner()) = Some(lan.clone());
         // Peers that discover this phone first connect to it; the accept loop
@@ -415,6 +494,16 @@ impl EngineCore {
                 }
             }
         });
+        // NSD may have resolved peers while the engine was stopped.
+        let remembered: Vec<(String, std::net::SocketAddr)> = self
+            .state()
+            .discovered
+            .iter()
+            .map(|(id, remote)| (id.clone(), *remote))
+            .collect();
+        for (id, remote) in remembered {
+            self.dial_discovered(&id, remote)?;
+        }
         Ok(())
     }
 
@@ -437,6 +526,48 @@ impl EngineCore {
 
     fn lan_offline(&self, id: [u8; 8]) {
         self.state().peers.remove(&hex_of(id));
+        // The service record usually outlives the session, so NSD reports
+        // nothing new; dial the remembered address once after a pause.
+        let Some(remote) = self.state().discovered.get(&hex_of(id)).copied() else {
+            return;
+        };
+        let Some(engine) = self.self_weak.upgrade() else {
+            return;
+        };
+        let id = hex_of(id);
+        self.runtime.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let _ = engine.dial_discovered(&id, remote);
+        });
+    }
+
+    /// Hands one GATT write from a central to its BLE link.
+    pub fn ble_packet(&self, peer_id: String, channel: u8, fragment: Vec<u8>, att_mtu: u16) {
+        if !self.state().running {
+            return;
+        }
+        let channel = match channel {
+            0 => Channel::Ctrl,
+            1 => Channel::Data,
+            2 => Channel::Credit,
+            _ => return,
+        };
+        let Some(ble) = self.ble.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
+            return;
+        };
+        ble.packet(
+            self.gatt.clone(),
+            &peer_id,
+            channel,
+            fragment,
+            att_mtu.max(23) as usize,
+        );
+    }
+
+    pub fn ble_disconnected(&self, peer_id: &str) {
+        if let Some(ble) = self.ble.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            ble.disconnected(peer_id);
+        }
     }
 
     pub fn stop(&self) -> Result<(), MobileError> {
@@ -452,6 +583,9 @@ impl EngineCore {
         self.nsd.stop();
         self.gatt.stop();
         self.p2p.stop();
+        if let Some(ble) = self.ble.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            ble.close();
+        }
         if let Some(lan) = self.lan.lock().unwrap_or_else(|p| p.into_inner()).take() {
             self.runtime.block_on(async move {
                 if let Ok(mut lan) = lan.try_lock() {
@@ -505,30 +639,42 @@ impl EngineCore {
     }
 
     pub fn discovered(&self, peer: PeerAddr) -> Result<(), MobileError> {
-        self.require_running()?;
         if peer.device_id.len() != 16 || !peer.device_id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(MobileError::InvalidInput {
                 detail: "NSD device id must be 16 hexadecimal digits".into(),
             });
         }
-        self.emit(MobileEvent::PeerDiscovered { peer: peer.clone() });
         let Ok(remote) = format!("{}:{}", peer.host, peer.port).parse() else {
             return Err(MobileError::InvalidInput {
                 detail: "resolved address is not a socket address".into(),
             });
         };
+        let id = peer.device_id.clone();
+        self.state().discovered.insert(id.clone(), remote);
+        self.emit(MobileEvent::PeerDiscovered { peer });
+        self.dial_discovered(&id, remote)
+    }
+
+    /// Pairs with or reconnects to a resolved device. Calls before the engine
+    /// runs are ignored; `start_lan` dials every remembered address.
+    fn dial_discovered(&self, id: &str, remote: std::net::SocketAddr) -> Result<(), MobileError> {
+        if !self.state().running {
+            return Ok(());
+        }
         let Some(lan) = self.lan.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
             return Ok(());
         };
+        let id = crate::lan::hex16(id);
         self.runtime.spawn(async move {
             let mut lan = lan.lock().await;
-            let id = crate::lan::hex16(&peer.device_id);
-            let connected = id.is_some_and(|id| lan.is_connected(id));
-            if connected {
+            let Some(id) = id else { return };
+            if lan.is_connected(id) {
                 return;
             }
-            match id.filter(|id| lan.trusted(*id).is_some()) {
-                Some(id) => lan.connect(remote, id).await,
+            match lan.trusted(id) {
+                Some(_) => {
+                    let _ = lan.connect(remote, id).await;
+                }
                 None => {
                     let _ = lan.pair(remote).await;
                 }
@@ -602,38 +748,14 @@ impl EngineCore {
             xtrans_proto::msg::TransferData::TYPE => {
                 let data = msg::decode::<xtrans_proto::msg::TransferData>(&frame.body)
                     .map_err(protocol_error)?;
-                if data.data.0.len() > 512 {
-                    return Err(MobileError::Protocol {
-                        detail: "BLE file chunk exceeds 512 bytes".into(),
-                    });
-                }
-                self.files.write_chunk(data.tid, data.idx, data.data.0)?;
-                self.gatt.notify_credit(peer_id, 8)?;
-                Ok(())
+                self.receive_chunk(data)
             }
             xtrans_proto::msg::TransferEnd::TYPE => {
                 let end = msg::decode::<xtrans_proto::msg::TransferEnd>(&frame.body)
                     .map_err(protocol_error)?;
-                self.files.finish(end.tid, end.ok)?;
-                let incoming = self.state().incoming.remove(&end.tid);
-                self.emit(MobileEvent::TransferProgress {
-                    transfer_id: end.tid,
-                    name: incoming
-                        .as_ref()
-                        .map(|f| f.name.clone())
-                        .unwrap_or_default(),
-                    bytes_done: incoming.as_ref().map(|f| f.size).unwrap_or(0),
-                    total_bytes: incoming.map(|f| f.size).unwrap_or(0),
-                    rate_kib_s: 0,
-                    direction: crate::TransferDirection::Receiving,
-                    status: if end.ok {
-                        crate::TransferStatus::Completed
-                    } else {
-                        crate::TransferStatus::Failed
-                    },
-                });
-                Ok(())
+                self.finish_incoming(end)
             }
+
             xtrans_proto::msg::TransferProgress::TYPE => {
                 let progress = msg::decode::<xtrans_proto::msg::TransferProgress>(&frame.body)
                     .map_err(protocol_error)?;
@@ -728,14 +850,23 @@ impl EngineCore {
         if !accepted {
             self.state().peers.remove(&peer_id);
         }
-        if let Some(id) = crate::lan::hex16(&peer_id) {
-            let lan = self.lan.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            if let Some(lan) = lan {
-                self.runtime.spawn(async move {
-                    let mut lan = lan.lock().await;
-                    lan.confirm(id, accepted).await;
-                });
-            }
+        let Some(id) = crate::lan::hex16(&peer_id) else {
+            return Ok(());
+        };
+        // The request came from one transport; the other has nothing pending
+        // and returns at once.
+        if let Some(ble) = self.ble.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            self.runtime.spawn({
+                let ble = ble.clone();
+                async move { ble.confirm(id, accepted).await }
+            });
+        }
+        let lan = self.lan.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(lan) = lan {
+            self.runtime.spawn(async move {
+                let mut lan = lan.lock().await;
+                lan.confirm(id, accepted).await;
+            });
         }
         Ok(())
     }
@@ -798,35 +929,37 @@ impl EngineCore {
                 detail: "file offer has an invalid name or size".into(),
             });
         }
-        let chunk_size = (offer.size / 1024)
-            .next_power_of_two()
-            .clamp(16 * 1024, 4 * 1024 * 1024) as u32;
-        let chunk_count = offer.size.div_ceil(u64::from(chunk_size)) as u32;
+        // Hashing reads the whole document once, so it runs on the blocking pool.
+        let files = self.files.clone();
+        let source = DocumentSource {
+            files,
+            path: offer.path.clone(),
+            size: offer.size,
+        };
+        let name = offer.name.clone();
+        let mime = offer.mime.clone();
+        let (sender, mut message) = self
+            .runtime
+            .block_on(self.runtime.spawn_blocking(move || {
+                let chunker = Chunker::with_source(Box::new(source)).map_err(engine_error)?;
+                let message = chunker
+                    .plan()
+                    .offer(0, name, 1, Some(mime), rand::rng().random::<u32>().max(1))
+                    .map_err(engine_error)?;
+                Ok::<_, MobileError>((Sender::new(0, chunker), message))
+            }))
+            .map_err(|error| MobileError::Io {
+                detail: error.to_string(),
+            })??;
         let tid = {
             let mut state = self.state();
             let tid = state.next_transfer;
             state.next_transfer += 1;
-            state.outgoing.insert(tid, (peer_id.clone(), offer.clone()));
+            state.outgoing.insert(tid, peer_id.clone());
+            state.senders.insert(tid, sender);
             tid
         };
-        let message = xtrans_proto::msg::TransferOffer {
-            tid,
-            name: offer.name.clone(),
-            size: offer.size,
-            kind: 1,
-            sha256: [0; 32],
-            chunk_size,
-            chunk_count,
-            mime: Some(offer.mime),
-            chunk_hashes: None,
-            req: rand::rng().random::<u32>().max(1),
-            item_id: None,
-            mtime: if offer.modified_ms == 0 {
-                None
-            } else {
-                Some(offer.modified_ms)
-            },
-        };
+        message.tid = tid;
         self.send_frame(
             &peer_id,
             Frame::new(
@@ -838,7 +971,7 @@ impl EngineCore {
             transfer_id: tid,
             name: message.name,
             bytes_done: 0,
-            total_bytes: offer.size,
+            total_bytes: message.size,
             rate_kib_s: 0,
             direction: crate::TransferDirection::Sending,
             status: crate::TransferStatus::Waiting,
@@ -851,187 +984,245 @@ impl EngineCore {
         peer_id: String,
         offer: xtrans_proto::msg::TransferOffer,
     ) -> Result<(), MobileError> {
-        if offer.name.is_empty()
-            || offer.name.len() > 255
-            || offer.chunk_size > 4 * 1024 * 1024
-            || offer.chunk_count == 0
-        {
-            return Err(MobileError::Protocol {
-                detail: "invalid incoming file offer".into(),
-            });
-        }
         let incoming = IncomingFile {
             transfer_id: offer.tid,
             peer_id,
-            name: offer.name,
+            name: offer.name.clone(),
             size: offer.size,
-            mime: offer.mime,
+            mime: offer.mime.clone(),
             chunk_size: offer.chunk_size,
             chunk_count: offer.chunk_count,
         };
-        self.state().incoming.insert(offer.tid, incoming.clone());
+        self.state().incoming.insert(offer.tid, offer);
         self.emit(MobileEvent::FileOfferReceived { offer: incoming });
         Ok(())
     }
 
     pub fn accept_file(&self, transfer_id: u64, accepted: bool) -> Result<(), MobileError> {
         self.require_running()?;
-        let incoming = self
-            .state()
-            .incoming
-            .get(&transfer_id)
-            .cloned()
-            .ok_or_else(|| MobileError::InvalidInput {
-                detail: "unknown incoming transfer".into(),
-            })?;
-        if accepted {
-            self.files.begin(incoming.clone())?;
-            let accept = xtrans_proto::msg::TransferAccept {
-                req: rand::rng().random::<u32>().max(1),
-                tid: transfer_id,
-                mode: 0,
-                have: ByteString(vec![0; incoming.chunk_count.div_ceil(8) as usize]),
+        let (peer, reply) = {
+            let mut state = self.state();
+            let Some(offer) = state.incoming.get(&transfer_id).cloned() else {
+                return Err(MobileError::InvalidInput {
+                    detail: "unknown incoming transfer".into(),
+                });
             };
-            self.send_frame(
-                &incoming.peer_id,
-                Frame::new(
-                    xtrans_proto::msg::TransferAccept::TYPE,
-                    msg::encode(&accept).map_err(protocol_error)?,
-                ),
-            )
-        } else {
-            let reject = xtrans_proto::msg::TransferReject {
-                req: rand::rng().random::<u32>().max(1),
-                tid: transfer_id,
-                reason: 1,
-            };
-            self.state().incoming.remove(&transfer_id);
-            self.send_frame(
-                &incoming.peer_id,
-                Frame::new(
-                    xtrans_proto::msg::TransferReject::TYPE,
-                    msg::encode(&reject).map_err(protocol_error)?,
-                ),
-            )
-        }
+            if !accepted {
+                state.incoming.remove(&transfer_id);
+                (
+                    offer.name,
+                    Frame::new(
+                        xtrans_proto::msg::TransferReject::TYPE,
+                        msg::encode(&xtrans_proto::msg::TransferReject {
+                            req: rand::rng().random::<u32>().max(1),
+                            tid: transfer_id,
+                            reason: 1,
+                        })
+                        .map_err(protocol_error)?,
+                    ),
+                )
+            } else {
+                // The receive directory belongs to the platform; the peer id is
+                // only recorded in the resume metadata.
+                let directory = self.files.receive_dir()?;
+                let peer = crate::lan::hex16(&offer.name).unwrap_or([0; 8]);
+                let (receiver, accept) =
+                    Receiver::open(offer.clone(), peer, directory).map_err(engine_error)?;
+                state.receivers.insert(transfer_id, receiver);
+                (
+                    offer.name,
+                    Frame::new(
+                        xtrans_proto::msg::TransferAccept::TYPE,
+                        msg::encode(&accept).map_err(protocol_error)?,
+                    ),
+                )
+            }
+        };
+        self.send_frame(&peer, reply)
     }
 
-    fn send_file_chunks(&self, transfer_id: u64) -> Result<(), MobileError> {
-        let (peer, offer) = self
-            .state()
-            .outgoing
-            .get(&transfer_id)
-            .cloned()
-            .ok_or_else(|| MobileError::InvalidInput {
-                detail: "unknown outgoing transfer".into(),
-            })?;
-        let chunk_size = (offer.size / 1024)
-            .next_power_of_two()
-            .clamp(16 * 1024, 4 * 1024 * 1024) as u32;
-        let count = offer.size.div_ceil(u64::from(chunk_size)) as u32;
-        let mut file_hash = blake3::Hasher::new();
-        for index in 0..count {
-            let offset = u64::from(index) * u64::from(chunk_size);
-            let length = chunk_size.min((offer.size - offset) as u32);
-            let mut position = 0;
-            while position < length {
-                let take = (length - position).min(512);
-                let bytes = self.files.read_chunk(
-                    offer.path.clone(),
-                    offset + u64::from(position),
-                    take,
-                )?;
-                let data = xtrans_proto::msg::TransferData {
-                    tid: transfer_id,
-                    idx: index,
-                    data: ByteString(bytes),
-                };
-                file_hash.update(&data.data.0);
-                self.send_frame(
-                    &peer,
-                    Frame::new(
-                        xtrans_proto::msg::TransferData::TYPE,
-                        msg::encode(&data).map_err(protocol_error)?,
-                    ),
-                )?;
-                position += take;
-            }
+    fn receive_chunk(&self, data: xtrans_proto::msg::TransferData) -> Result<(), MobileError> {
+        let mut state = self.state();
+        let Some(receiver) = state.receivers.get_mut(&data.tid) else {
+            return Err(MobileError::InvalidInput {
+                detail: "chunk for an unknown incoming transfer".into(),
+            });
+        };
+        let tid = data.tid;
+        let done = receiver.receive(data).map_err(engine_error)?;
+        let incoming = state.incoming.get(&tid).cloned();
+        drop(state);
+        if let Some(incoming) = incoming {
             self.emit(MobileEvent::TransferProgress {
-                transfer_id,
-                name: offer.name.clone(),
-                bytes_done: (offset + u64::from(length)).min(offer.size),
-                total_bytes: offer.size,
+                transfer_id: tid,
+                name: incoming.name,
+                bytes_done: if done { incoming.size } else { 0 },
+                total_bytes: incoming.size,
                 rate_kib_s: 0,
-                direction: crate::TransferDirection::Sending,
+                direction: crate::TransferDirection::Receiving,
                 status: crate::TransferStatus::Active,
             });
         }
-        let end = xtrans_proto::msg::TransferEnd {
-            tid: transfer_id,
-            ok: true,
-            blake3: *file_hash.finalize().as_bytes(),
-            req: rand::rng().random::<u32>().max(1),
+        Ok(())
+    }
+
+    fn finish_incoming(&self, end: xtrans_proto::msg::TransferEnd) -> Result<(), MobileError> {
+        let size = self
+            .state()
+            .incoming
+            .remove(&end.tid)
+            .map(|offer| offer.size)
+            .unwrap_or(0);
+        if !end.ok {
+            self.emit(MobileEvent::TransferProgress {
+                transfer_id: end.tid,
+                name: String::new(),
+                bytes_done: 0,
+                total_bytes: 0,
+                rate_kib_s: 0,
+                direction: crate::TransferDirection::Receiving,
+                status: crate::TransferStatus::Failed,
+            });
+            return Ok(());
+        }
+        let Some(mut receiver) = self.state().receivers.remove(&end.tid) else {
+            return Ok(());
         };
-        self.send_frame(
-            &peer,
-            Frame::new(
-                xtrans_proto::msg::TransferEnd::TYPE,
-                msg::encode(&end).map_err(protocol_error)?,
-            ),
-        )?;
-        self.state().outgoing.remove(&transfer_id);
+        let path = receiver.verify(&end).map_err(engine_error)?;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| end.tid.to_string());
+        self.files
+            .commit(path.to_string_lossy().to_string(), name.clone())?;
         self.emit(MobileEvent::TransferProgress {
-            transfer_id,
-            name: offer.name,
-            bytes_done: offer.size,
-            total_bytes: offer.size,
+            transfer_id: end.tid,
+            name,
+            bytes_done: size,
+            total_bytes: size,
             rate_kib_s: 0,
-            direction: crate::TransferDirection::Sending,
+            direction: crate::TransferDirection::Receiving,
             status: crate::TransferStatus::Completed,
         });
         Ok(())
     }
 
-    pub fn file_chunk(&self, transfer_id: u64, index: u32) -> Result<Vec<u8>, MobileError> {
-        let (_, offer) = self
-            .state()
-            .outgoing
-            .get(&transfer_id)
-            .cloned()
-            .ok_or_else(|| MobileError::InvalidInput {
-                detail: "unknown outgoing transfer".into(),
-            })?;
-        let chunk_size = (offer.size / 1024)
-            .next_power_of_two()
-            .clamp(16 * 1024, 4 * 1024 * 1024) as u32;
-        let offset = u64::from(index) * u64::from(chunk_size);
-        if offset >= offer.size {
-            return Err(MobileError::InvalidInput {
-                detail: "file chunk index is out of range".into(),
+    /// Sends every chunk, then `TRANSFER_END`. The session layer delivers the
+    /// frames in order, so no chunk accounting is needed on this side.
+    fn send_file_chunks(&self, transfer_id: u64) -> Result<(), MobileError> {
+        let (peer, mut sender) = {
+            let mut state = self.state();
+            let Some(peer) = state.outgoing.get(&transfer_id).cloned() else {
+                return Err(MobileError::InvalidInput {
+                    detail: "unknown outgoing transfer".into(),
+                });
+            };
+            let Some(sender) = state.senders.remove(&transfer_id) else {
+                return Ok(());
+            };
+            (peer, sender)
+        };
+        let total = sender.plan().size;
+        let result = self.stream_chunks(&peer, transfer_id, &mut sender, total);
+        self.state().outgoing.remove(&transfer_id);
+        let completed = result.is_ok();
+        let status = if completed {
+            crate::TransferStatus::Completed
+        } else {
+            crate::TransferStatus::Failed
+        };
+        if let Err(error) = result {
+            self.emit(MobileEvent::Error {
+                detail: format!("sending file failed: {error}"),
             });
         }
-        self.files.read_chunk(
-            offer.path,
-            offset,
-            chunk_size.min((offer.size - offset) as u32),
+        self.emit(MobileEvent::TransferProgress {
+            transfer_id,
+            name: String::new(),
+            bytes_done: if completed { total } else { 0 },
+            total_bytes: total,
+            rate_kib_s: 0,
+            direction: crate::TransferDirection::Sending,
+            status,
+        });
+        Ok(())
+    }
+
+    fn stream_chunks(
+        &self,
+        peer: &str,
+        transfer_id: u64,
+        sender: &mut Sender,
+        total: u64,
+    ) -> Result<(), MobileError> {
+        let mut sent = 0_u64;
+        loop {
+            let batch = sender.next_batch().map_err(engine_error)?;
+            if batch.is_empty() {
+                break;
+            }
+            for chunk in &batch {
+                self.send_frame(
+                    peer,
+                    Frame::new(
+                        xtrans_proto::msg::TransferData::TYPE,
+                        msg::encode(chunk).map_err(protocol_error)?,
+                    ),
+                )?;
+                sender.acknowledge(chunk.idx).map_err(engine_error)?;
+                sent += chunk.data.0.len() as u64;
+            }
+            self.emit(MobileEvent::TransferProgress {
+                transfer_id,
+                name: String::new(),
+                bytes_done: sent.min(total),
+                total_bytes: total,
+                rate_kib_s: 0,
+                direction: crate::TransferDirection::Sending,
+                status: crate::TransferStatus::Active,
+            });
+        }
+        let end = sender
+            .finish(rand::rng().random::<u32>().max(1))
+            .map_err(engine_error)?;
+        self.send_frame(
+            peer,
+            Frame::new(
+                xtrans_proto::msg::TransferEnd::TYPE,
+                msg::encode(&end).map_err(protocol_error)?,
+            ),
         )
     }
-
     fn send_frame(&self, peer_id: &str, frame: Frame) -> Result<(), MobileError> {
-        let encoded = frame.encode().map_err(protocol_error)?;
-        if self.lan_send(peer_id, &frame, &encoded) {
+        if self.lan_send(peer_id, &frame) {
             return Ok(());
         }
-        self.gatt.send(peer_id.into(), encoded)
+        if self.ble_send(peer_id, &frame) {
+            return Ok(());
+        }
+        Err(MobileError::InvalidInput {
+            detail: format!("no connected peer {peer_id}"),
+        })
     }
 
-    fn lan_send(&self, peer_id: &str, frame: &Frame, encoded: &[u8]) -> bool {
+    fn ble_send(&self, peer_id: &str, frame: &Frame) -> bool {
+        let Some(id) = crate::lan::hex16(peer_id) else {
+            return false;
+        };
+        let guard = self.ble.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(ble) = guard.as_ref() else {
+            return false;
+        };
+        ble.send(id, frame)
+    }
+
+    fn lan_send(&self, peer_id: &str, frame: &Frame) -> bool {
         let guard = self.lan.lock().unwrap_or_else(|p| p.into_inner());
         let Some(lan) = guard.as_ref() else {
             return false;
         };
         lan.try_lock()
-            .map(|lan| lan.send(peer_id, frame, encoded))
+            .map(|lan| lan.send(peer_id, frame))
             .unwrap_or(false)
     }
 
@@ -1143,6 +1334,12 @@ fn validate_clip(clip: &ClipSnapshot) -> Result<(), MobileError> {
 }
 
 fn protocol_error(error: xtrans_proto::error::ProtocolError) -> MobileError {
+    MobileError::Protocol {
+        detail: error.to_string(),
+    }
+}
+
+fn engine_error(error: EngineError) -> MobileError {
     MobileError::Protocol {
         detail: error.to_string(),
     }

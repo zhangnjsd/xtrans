@@ -1,5 +1,6 @@
 //! Android-facing UniFFI API. Platform adapters own all Android I/O.
 
+mod ble;
 mod engine;
 mod lan;
 mod protocol;

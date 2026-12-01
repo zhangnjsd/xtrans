@@ -1,8 +1,10 @@
 namespace xtrans {
     [Throws=MobileError]
     bytes encode_clip_frame(ClipSnapshot clip, u32 req);
+    // Decodes a CLIP_PUSH frame and verifies the inline content against its
+    // hash and length; returns the fields a JVM round trip can compare.
     [Throws=MobileError]
-    bytes decode_clip_frame(bytes frame);
+    DecodedClip decode_clip_frame(bytes frame);
     [Throws=MobileError]
     sequence<bytes> fragment_ble_frame(bytes frame, u16 att_mtu);
 };
@@ -21,6 +23,13 @@ dictionary ClipSnapshot {
     required     bytes content;
     required     string mime;
     required     u64 timestamp_ms;
+};
+dictionary DecodedClip {
+    required     bytes content;
+    required     string mime;
+    required     u64 timestamp_ms;
+    required     u32 req;
+    required     bytes sha256;
 };
 
 dictionary PeerAddr {
@@ -96,14 +105,15 @@ dictionary IncomingFile {
 };
 
 callback interface PlatformFileStore {
+    // Reads `length` bytes of an outbound document at `offset` (a content URI).
     [Throws=MobileError]
     bytes read_chunk(string path, u64 offset, u32 length);
+    // Directory the engine may write partial files into.
     [Throws=MobileError]
-    void begin(IncomingFile offer);
+    string receive_dir();
+    // Moves a verified file into the user's receive folder, if one was chosen.
     [Throws=MobileError]
-    void write_chunk(u64 transfer_id, u32 index, bytes data);
-    [Throws=MobileError]
-    void finish(u64 transfer_id, boolean success);
+    void commit(string path, string name);
 };
 
 callback interface MobileEventListener {
@@ -127,10 +137,12 @@ callback interface PlatformNsd {
 callback interface PlatformGattServer {
     [Throws=MobileError]
     void start(bytes info_cbor);
+    /// Sends one fragment; `ctrl` picks the control characteristic, otherwise data.
     [Throws=MobileError]
-    void send(string peer_id, bytes frame);
+    void send_fragment(string peer_id, boolean ctrl, bytes fragment);
     [Throws=MobileError]
     void notify_credit(string peer_id, u16 credits);
+    void disconnect(string peer_id);
     void stop();
 };
 
@@ -144,6 +156,11 @@ interface MobileEngine {
     [Throws=MobileError]
     constructor(MobileConfig config, MobileEventListener listener, PlatformClipboard clipboard, PlatformNsd nsd, PlatformGattServer gatt, PlatformWifiP2p p2p, PlatformFileStore files);
     string device_id();
+    /// Hands one GATT write from a central to the BLE link. `channel` is 0 for
+    /// CTRL, 1 for DATA, and 2 for CREDIT.
+    void ble_packet(string peer_id, u8 channel, bytes fragment, u16 att_mtu);
+    /// The central disconnected; its link is gone.
+    void ble_disconnected(string peer_id);
     [Throws=MobileError]
     void start();
     [Throws=MobileError]
@@ -168,6 +185,4 @@ interface MobileEngine {
     u64 send_file(string peer_id, FileOffer offer);
     [Throws=MobileError]
     void accept_file(u64 transfer_id, boolean accepted);
-    [Throws=MobileError]
-    bytes file_chunk(u64 transfer_id, u32 index);
 };

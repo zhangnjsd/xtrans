@@ -65,7 +65,10 @@ impl Discovery {
             "",
             port,
             &properties[..],
-        )?;
+        )?
+        // Fill the address records from the interfaces mdns-sd joined; an
+        // explicit address list would go stale when the network changes.
+        .enable_addr_auto();
         self.daemon.register(info.clone())?;
         self.registration = Some(info.get_fullname().to_string());
         Ok(())
@@ -79,6 +82,9 @@ impl Discovery {
     }
 
     /// Waits for the next resolved peer, skipping the local device.
+    /// Waits for the next peer other than `local`. Returns `None` when the
+    /// mDNS daemon stops. When discovery never started, this never resolves, so
+    /// callers may select on it without spinning.
     pub async fn next_peer(&mut self, local: [u8; 8]) -> Option<DiscoveredPeer> {
         loop {
             let event = self.next().await?;
@@ -91,7 +97,10 @@ impl Discovery {
     }
 
     pub async fn next(&mut self) -> Option<ServiceEvent> {
-        self.events.as_mut()?.recv_async().await.ok()
+        match self.events.as_mut() {
+            Some(events) => events.recv_async().await.ok(),
+            None => std::future::pending().await,
+        }
     }
 
     pub fn unregister(&mut self) {

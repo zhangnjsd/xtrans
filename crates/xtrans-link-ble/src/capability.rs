@@ -6,6 +6,10 @@ use xtrans_proto::msg::{ClipKind, DeviceId, Platform};
 
 pub const INITIAL_CREDITS: u16 = 8;
 pub const CREDIT_BATCH: u16 = 8;
+/// The sender's balance at which the receiver tops it up. Waiting for the
+/// sender to hit an exact batch boundary deadlocks whenever its balance runs
+/// out before the next multiple of `CREDIT_BATCH`.
+pub const CREDIT_LOW_WATER: u16 = 2;
 pub const CREDIT_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_TEXT: usize = 32 * 1024;
 pub const MAX_IMAGE: usize = 64 * 1024;
@@ -142,19 +146,23 @@ impl CreditWindow {
     }
 }
 
+/// Decides when the receiver grants more credit. It tracks what the sender
+/// can still have: the initial grant plus everything granted since, minus
+/// every fragment received.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CreditReplenisher {
-    consumed: u16,
+    received: u32,
+    granted: u32,
 }
 
 impl CreditReplenisher {
     pub fn consumed(&mut self) -> Option<u16> {
-        self.consumed += 1;
-        if self.consumed == CREDIT_BATCH {
-            self.consumed = 0;
-            Some(CREDIT_BATCH)
-        } else {
-            None
+        self.received += 1;
+        let sender_balance = INITIAL_CREDITS as i64 + self.granted as i64 - self.received as i64;
+        if sender_balance > CREDIT_LOW_WATER as i64 {
+            return None;
         }
+        self.granted += CREDIT_BATCH as u32;
+        Some(CREDIT_BATCH)
     }
 }

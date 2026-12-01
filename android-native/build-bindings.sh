@@ -8,6 +8,10 @@ cargo "${PROFILE[@]}"
 cargo run --manifest-path "$ROOT/crates/xtrans-mobile/Cargo.toml" --bin uniffi-bindgen -- generate \
   --library "$ROOT/target/$MODE/libxtrans_mobile.so" \
   --config "$ROOT/crates/xtrans-mobile/uniffi.toml" --language kotlin --out-dir "$ROOT/android-native/core/src/main/java"
+# The host build also feeds the JVM encoding test, which loads this file
+# through JNA by absolute path (see core/build.gradle.kts).
+mkdir -p "$ROOT/android-native/core/build/host-lib"
+cp "$ROOT/target/$MODE/libxtrans_mobile.so" "$ROOT/android-native/core/build/host-lib/"
 if command -v cargo-ndk >/dev/null && [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
   STRIP_TOOL="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -maxdepth 3 -name llvm-strip 2>/dev/null | head -1)"
   declare -A JNI_ABI=([aarch64-linux-android]=arm64-v8a [armv7-linux-androideabi]=armeabi-v7a [x86_64-linux-android]=x86_64)

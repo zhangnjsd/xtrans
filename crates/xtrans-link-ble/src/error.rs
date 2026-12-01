@@ -37,6 +37,8 @@ pub enum Error {
     Protocol(#[from] xtrans_proto::error::ProtocolError),
     #[error("Bluetooth error: {0}")]
     Bluetooth(#[from] btleplug::Error),
+    #[error("platform I/O failed: {0}")]
+    Platform(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

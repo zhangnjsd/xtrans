@@ -9,10 +9,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use xtrans_core::identity::Identity;
 use xtrans_proto::{
     consts::IDENTITY_CONTEXT,
-    consts::{Caps, MAX_FRAME_LAN, PROTOCOL_VERSION},
+    consts::{Caps, MAX_FRAME_BLE, MAX_FRAME_LAN, PROTOCOL_VERSION},
     error::ProtocolError,
     frame::Frame,
-    msg::{self, Hello, HelloAck, Identity as IdentityMessage, Message as _, Ping, Pong},
+    msg::{
+        self, Hello, HelloAck, IdentAnnounce, Identity as IdentityMessage, Message as _, Ping, Pong,
+    },
 };
 
 pub use xtrans_proto::msg::Platform;
@@ -96,6 +98,17 @@ pub trait ByteStream: Send + Sync {
         bytes: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
     fn read<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + 'a>>;
+    /// Releases the link underneath. Byte streams have nothing to release;
+    /// link-backed streams such as BLE disconnect.
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+    /// Processes pending link traffic without consuming a frame. Links with
+    /// receiver-side flow control need this while no read is active, or the
+    /// peer runs out of credit.
+    fn pump<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Length-prefixed stream over `tokio::io` halves, matching the LAN wire format.
@@ -323,8 +336,56 @@ impl SessionCore {
         Ok(Self::new(stream, transport, peer_id, Vec::new()))
     }
 
+    /// Sends the initiator's device id as one plaintext message before the
+    /// handshake. Only BLE needs it: the responder cannot learn the identity
+    /// from the link itself, and the frame only selects the key.
+    pub async fn announce(stream: &mut dyn ByteStream, dev_id: [u8; 8]) -> Result<()> {
+        let frame = Frame::new(
+            IdentAnnounce::TYPE,
+            msg::encode(&IdentAnnounce {
+                dev_id: dev_id.to_vec(),
+            })
+            .map_err(SessionError::from)?,
+        );
+        stream
+            .write(&frame.encode().map_err(SessionError::from)?)
+            .await
+    }
+
+    /// Reads the frame written by [`SessionCore::announce`]. Any other frame is
+    /// a protocol error; nothing else may precede the handshake.
+    pub async fn read_announce(stream: &mut dyn ByteStream) -> Result<[u8; 8]> {
+        let bytes = stream.read().await?;
+        let frame = Frame::decode(&bytes, MAX_FRAME_BLE).map_err(SessionError::from)?;
+        if frame.message_type != IdentAnnounce::TYPE {
+            return Err(SessionError::UnexpectedMessage(frame.message_type));
+        }
+        let announce = msg::decode::<IdentAnnounce>(&frame.body).map_err(SessionError::from)?;
+        if announce.dev_id.len() != 8 {
+            return Err(SessionError::InvalidWire(
+                "IDENT_ANNOUNCE dev_id must be 8 bytes",
+            ));
+        }
+        Ok(announce
+            .dev_id
+            .as_slice()
+            .try_into()
+            .expect("length checked above"))
+    }
+
     pub fn peer_hello(&self) -> &Hello {
         &self.peer_hello
+    }
+
+    /// Closes the underlying link. Further reads and writes fail.
+    pub async fn close(&mut self) {
+        self.stream.close().await;
+    }
+
+    /// Keeps the link alive while the session is idle: answers nothing, but
+    /// services the peer's flow control.
+    pub async fn pump(&mut self) -> Result<()> {
+        self.stream.pump().await
     }
 
     pub fn peer_id(&self) -> [u8; 8] {

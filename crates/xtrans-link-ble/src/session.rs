@@ -31,6 +31,18 @@ where
                 .map_err(session_error)
         })
     }
+
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let _ = crate::SessionLink::close(self).await;
+        })
+    }
+
+    fn pump<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
+        Box::pin(async move { self.pump_credits().await.map_err(session_error) })
+    }
 }
 
 fn session_error(error: crate::Error) -> SessionError {

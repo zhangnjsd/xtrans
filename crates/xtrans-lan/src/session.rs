@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
 use quinn::{Connection, RecvStream, SendStream};
 use xtrans_core::identity::Identity;
@@ -108,6 +108,9 @@ impl Session {
         Ok(Self::new(connection, core))
     }
 
+    /// Answers a connection from a trusted device with `Noise_KK`. A peer
+    /// that lost its trust store dials with `XX` instead, which fails the
+    /// handshake; the caller then starts a fresh pairing from this side.
     pub(crate) async fn accept_reconnect_on_connection(
         identity: &Identity,
         connection: Connection,
@@ -115,6 +118,27 @@ impl Session {
         peer_x25519: &[u8; 32],
         peer_ed25519: &[u8; 32],
         profile: &HelloProfile,
+    ) -> Result<Self> {
+        Self::accept_reconnect_on_connection_with_tag(
+            identity,
+            connection,
+            peer_id,
+            peer_x25519,
+            peer_ed25519,
+            profile,
+            transport::LAN,
+        )
+        .await
+    }
+
+    async fn accept_reconnect_on_connection_with_tag(
+        identity: &Identity,
+        connection: Connection,
+        peer_id: [u8; 8],
+        peer_x25519: &[u8; 32],
+        peer_ed25519: &[u8; 32],
+        profile: &HelloProfile,
+        transport_tag: u8,
     ) -> Result<Self> {
         let actual_certificate = peer_certificate(&connection)?;
         if certificate_ed25519(&actual_certificate)? != *peer_ed25519 {
@@ -127,7 +151,7 @@ impl Session {
         let mut core = SessionCore::reconnect_responder(
             Box::new(IoByteStream::new(recv, send)),
             identity,
-            transport::LAN,
+            transport_tag,
             peer_id,
             peer_x25519,
         )
@@ -135,6 +159,68 @@ impl Session {
         core.set_peer_certificate(actual_certificate);
         core.exchange_hello(identity, profile).await?;
         Ok(Self::new(connection, core))
+    }
+
+    /// Connects to a trusted device over a punched UDP path. The socket is
+    /// owned by the endpoint the caller built with `endpoint_on_socket`, so
+    /// QUIC runs on the same port the probes used.
+    pub async fn reconnect_p2p(
+        endpoint: &quinn::Endpoint,
+        identity: &Identity,
+        remote: SocketAddr,
+        peer_id: [u8; 8],
+        peer_x25519: &[u8; 32],
+        peer_ed25519: &[u8; 32],
+        profile: &HelloProfile,
+    ) -> Result<Self> {
+        let connection = endpoint.connect(remote, "xtrans.local")?.await?;
+        let actual_certificate = peer_certificate(&connection)?;
+        if certificate_ed25519(&actual_certificate)? != *peer_ed25519 {
+            return Err(Error::CertificateMismatch);
+        }
+        if certificate_device_id(&actual_certificate)? != peer_id {
+            return Err(Error::IdentityMismatch);
+        }
+        let (send, recv) = connection.open_bi().await?;
+        let mut core = SessionCore::reconnect_initiator(
+            Box::new(IoByteStream::new(recv, send)),
+            identity,
+            transport::P2P,
+            peer_id,
+            peer_x25519,
+        )
+        .await?;
+        core.set_peer_certificate(actual_certificate);
+        core.exchange_hello(identity, profile).await?;
+        Ok(Self::new(connection, core))
+    }
+
+    /// Server side of `reconnect_p2p`: waits for the client on a punched path
+    /// and runs the `Noise_KK` responder.
+    pub async fn accept_p2p(
+        endpoint: &quinn::Endpoint,
+        identity: &Identity,
+        peer_id: [u8; 8],
+        peer_x25519: &[u8; 32],
+        peer_ed25519: &[u8; 32],
+        profile: &HelloProfile,
+    ) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let incoming = tokio::time::timeout_at(deadline, endpoint.accept())
+            .await
+            .map_err(|_| Error::Timeout(Duration::from_secs(3)))?
+            .ok_or(Error::Closed)?;
+        let connection = incoming.await?;
+        Self::accept_reconnect_on_connection_with_tag(
+            identity,
+            connection,
+            peer_id,
+            peer_x25519,
+            peer_ed25519,
+            profile,
+            transport::P2P,
+        )
+        .await
     }
 
     /// Runs the `Noise_XX` responder on an already-accepted connection whose

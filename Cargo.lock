@@ -4679,6 +4679,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "xtrans-link-p2p"
+version = "0.1.0"
+dependencies = [
+ "rand 0.10.4",
+ "socket2",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "xtrans-core",
+ "xtrans-lan",
+ "xtrans-proto",
+ "xtrans-public",
+ "xtrans-session",
+]
+
+[[package]]
 name = "xtrans-link-relay"
 version = "0.1.0"
 dependencies = [
@@ -4698,6 +4714,7 @@ dependencies = [
 name = "xtrans-mobile"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "blake3",
  "ciborium",
  "rand 0.10.4",
@@ -4708,8 +4725,11 @@ dependencies = [
  "tokio",
  "uniffi",
  "xtrans-core",
+ "xtrans-engine",
  "xtrans-lan",
+ "xtrans-link-ble",
  "xtrans-proto",
+ "xtrans-session",
 ]
 
 [[package]]
@@ -4830,6 +4850,7 @@ dependencies = [
  "xtrans-engine",
  "xtrans-lan",
  "xtrans-link-ble",
+ "xtrans-link-p2p",
  "xtrans-link-relay",
  "xtrans-proto",
  "xtrans-public",

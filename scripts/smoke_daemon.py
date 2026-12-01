@@ -210,9 +210,13 @@ def main() -> int:
             b.call("update_settings", relay_url=relay_url)
             b.stop()
             b.log = open(b.dir.with_suffix(".log"), "a")
-            b.extra_args = ["--relay", relay_url]
+            # Without LAN discovery B is reachable only through the relay, so the lock
+            # checks below exercise a real fallback.
+            b.extra_args = ["--relay", relay_url, "--no-lan"]
             b.start()
-            wait_for(a, lambda s: not [p for p in s["peers"] if p["online"]], "A sees B offline", timeout=45.0)
+            # The relay session stays up while B is down (store-and-forward); only the LAN
+            # link has to disappear.
+            wait_for(a, lambda s: not [p for p in s["peers"] if p["online"] and "lan" in (p["transport"] or "")], "A sees B offline on LAN", timeout=45.0)
             relay_text = "relayed clipboard " + state["device_id"]
             a.call("send_clipboard", text=relay_text, peer_id=req_a["peer_id"])
             got_b = wait_for(b, lambda s: [h["preview"] for h in s["history"] if h["preview"] == relay_text], "B relayed clipboard", timeout=30.0)[1]

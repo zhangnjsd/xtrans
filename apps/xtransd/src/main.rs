@@ -2,6 +2,7 @@ mod ble;
 mod ipc;
 mod net;
 mod notify;
+mod p2p;
 mod picker;
 mod relay;
 mod rendezvous;
@@ -36,6 +37,9 @@ struct Cli {
     /// Override the relay server URL.
     #[arg(long)]
     relay: Option<String>,
+    /// Skip LAN discovery; the daemon is reachable only through a relay.
+    #[arg(long)]
+    no_lan: bool,
     /// Print the persistent device identifier and exit.
     #[arg(long)]
     print_id: bool,
@@ -52,11 +56,27 @@ struct Config {
     auto_accept: bool,
     lan_port: u16,
     mdns: bool,
+    /// Advertise and browse over mDNS. With it off the daemon still accepts
+    /// direct connections, but nothing announces its address.
+    lan_enabled: bool,
     ble_enabled: bool,
     clipboard_enabled: bool,
     relay_url: Option<String>,
+    /// STUN servers for direct connections across networks, comma separated.
+    /// Empty means self-hosted STUN only.
+    stun_servers: String,
     routing_lock: Option<String>,
     routing_hysteresis: u8,
+}
+
+impl Config {
+    /// Parsed STUN server list from `p2p.stun_servers`.
+    fn stun_servers(&self) -> Vec<std::net::SocketAddr> {
+        self.stun_servers
+            .split(',')
+            .filter_map(|entry| entry.trim().parse().ok())
+            .collect()
+    }
 }
 
 impl Default for Config {
@@ -70,9 +90,11 @@ impl Default for Config {
             auto_accept: false,
             lan_port: 47820,
             mdns: true,
+            lan_enabled: true,
             ble_enabled: true,
             clipboard_enabled: true,
             relay_url: None,
+            stun_servers: String::new(),
             routing_lock: None,
             routing_hysteresis: 10,
         }
@@ -105,6 +127,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cli.relay.is_some() {
         config.relay_url = cli.relay;
     }
+    if cli.no_lan {
+        config.lan_enabled = false;
+    }
     if cli.print_config {
         print!("{}", toml::to_string_pretty(&config)?);
         return Ok(());
@@ -129,6 +154,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(async move {
         let _ = ipc::serve(&socket_path, socket_service).await;
     });
+    let stun_servers = config.stun_servers();
     let (net_tx, net_rx) = tokio::sync::mpsc::channel(64);
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -150,6 +176,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     auto_accept: config.auto_accept,
                     clipboard,
                     relay_url: config.relay_url.clone(),
+                    lan_enabled: config.lan_enabled,
+                    stun_servers,
                 },
                 event_tx,
                 net_rx,
@@ -188,7 +216,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Some(event) = event_rx.recv() => {
-                if let Some(peer) = apply_event(&mut live, &store, event)? {
+                if let Some(peer) = apply_event(&mut live, &store, event, &net_tx).await? {
                     resume_outbound(&net_tx, &store, peer);
                 }
             }
@@ -317,6 +345,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                     };
+                    // A new attempt replaces any stale request still on screen.
+                    live.pairing = None;
                     tokio::spawn({
                         let net_tx = net_tx.clone();
                         async move {
@@ -638,10 +668,11 @@ async fn push_runtime_settings(net_tx: &tokio::sync::mpsc::Sender<net::Command>,
 }
 
 /// Returns the peer that just came online, if any.
-fn apply_event(
+async fn apply_event(
     live: &mut Live,
     store: &Store,
     event: net::NetEvent,
+    net_tx: &tokio::sync::mpsc::Sender<net::Command>,
 ) -> Result<Option<[u8; 8]>, Box<dyn std::error::Error>> {
     match event {
         net::NetEvent::PeerOnline {
@@ -680,7 +711,12 @@ fn apply_event(
         }
         net::NetEvent::PairingFailed { reason } => {
             tracing::warn!(%reason, "pairing failed");
+            // The request that failed is no longer pending; drop whatever is left over.
+            live.pairing = None;
             live.notice = reason;
+        }
+        net::NetEvent::RelaySend { peer, outbox } => {
+            let _ = net_tx.send(net::Command::Peer(peer, outbox)).await;
         }
         net::NetEvent::Routed(decision) => {
             let chosen = decision

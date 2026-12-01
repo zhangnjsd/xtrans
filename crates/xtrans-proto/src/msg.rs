@@ -245,6 +245,17 @@ impl Message for Identity {
     const TYPE: u8 = 0x04;
 }
 
+/// Plaintext identity of the BLE initiator, sent before the first Noise
+/// message so the responder can select `Noise_KK` for a trusted peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentAnnounce {
+    #[serde(rename = "1")]
+    pub dev_id: Vec<u8>,
+}
+impl Message for IdentAnnounce {
+    const TYPE: u8 = 0x05;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ping {
     #[serde(rename = "1")]
@@ -274,6 +285,49 @@ pub struct BleCredit {
 }
 impl Message for BleCredit {
     const TYPE: u8 = 0x12;
+}
+
+/// Address of a device on the same network, announced over an existing link
+/// when mDNS is unavailable (PROTOCOL §5.7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct P2pAddr {
+    #[serde(rename = "1")]
+    pub ip: String,
+    #[serde(rename = "2")]
+    pub port: u16,
+    #[serde(rename = "3")]
+    pub role: u8,
+}
+impl Message for P2pAddr {
+    const TYPE: u8 = 0x60;
+}
+
+/// One UDP candidate for NAT traversal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct P2pCandidate {
+    #[serde(rename = "1")]
+    pub kind: u8,
+    #[serde(rename = "2")]
+    pub ip: String,
+    #[serde(rename = "3")]
+    pub port: u16,
+    #[serde(rename = "4")]
+    pub prio: u16,
+}
+
+/// Both ends probe each other's candidates with `token`; the side with the
+/// smaller device id is the server (PROTOCOL §5.7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct P2pCandidates {
+    #[serde(rename = "1")]
+    pub cands: Vec<P2pCandidate>,
+    #[serde(rename = "2")]
+    pub token: Vec<u8>,
+    #[serde(rename = "3")]
+    pub role: u8,
+}
+impl Message for P2pCandidates {
+    const TYPE: u8 = 0x61;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

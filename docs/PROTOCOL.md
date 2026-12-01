@@ -139,6 +139,18 @@ Sent inside an established Noise channel when the handshake ran without a known 
 
 The receiver derives `dev_id = BLAKE3(ed25519_pub)[..8]` from the certificate. A signature that does not verify under the embedded key, or a `handshake_hash` that differs from the local one, terminates the session with `ERROR{Untrusted}`.
 
+BLE pairing uses the same message: the `XX` handshake over GATT carries no certificate, so the desktop sends `IDENTITY` right after the handshake and the phone answers with its own (§6.6).
+
+### 3.3b `IDENT_ANNOUNCE`, Type 0x05
+
+Sent in clear as the first link frame on BLE, before any Noise message. The GATT server cannot know which desktop connected, so the initiator names itself; the responder uses the id to choose between `KK` (trusted) and `XX` (unknown). The message is a plain frame on the data channel, fragmented like any other (§6.2).
+
+| Key | Field | Type | Description |
+|-----|-------|------|-------------|
+| 1 | `dev_id` | bstr(8) | The initiator's device identifier |
+
+The id is a claim, not proof: `KK` authenticates it through the pre-shared keys, and `XX` is followed by `IDENTITY`, whose signed certificate must hash to the announced id. A mismatch terminates the session.
+
 ### 3.4 Error Codes
 
 | Code | Name | Session terminated |
@@ -220,7 +232,7 @@ The sender calculates RTT from `ts` and writes it to `LinkProfile`. Send every 1
 
 **`BLE_CREDIT` (0x12)**: `{1: credits}`, where `credits` is u16 and represents newly sendable fragments.
 
-Initial credit is 8 fragments. Sending one fragment consumes one credit; the receiver replenishes 8 after consuming every 8 fragments.
+Initial credit is 8 fragments. Sending one fragment consumes one credit. The receiver tracks the sender's balance (the initial grant plus every grant since, minus every fragment received) and replenishes 8 as soon as that balance falls to 2 or below. Waiting for a fixed batch boundary would deadlock a sender whose balance runs out before the next multiple of 8.
 
 ### 5.3 Clipboard
 
@@ -367,7 +379,7 @@ bit13..0   seq, fragment sequence within the frame, starting at 0, maximum 16383
 ### 6.3 Flow Control
 
 - `DATA` uses WriteWithoutResponse and may drop data silently. A fragment may be sent only with `BLE_CREDIT` authorization.
-- Initial credit is 8 fragments. After consuming every 8 fragments, the receiver replenishes 8 through the `CREDIT` characteristic or sends a `BLE_CREDIT` message on `CTRL`.
+- Initial credit is 8 fragments. When the sender's balance (initial grant plus every grant since, minus every fragment received) falls to 2, the receiver replenishes 8 through the `CREDIT` characteristic or sends a `BLE_CREDIT` message on `CTRL`.
 - If credit is exhausted and not replenished for 5 seconds, declare the link stalled, disconnect and reconnect, and increment a counter.
 
 ### 6.4 MTU and Recommended Parameters
@@ -384,6 +396,18 @@ bit13..0   seq, fragment sequence within the frame, starting at 0, maximum 16383
 
 - The phone carries `dev_id` in `INFO`. Desktop scans filter by Service UUID using `ScanFilter::services`, avoiding unrelated devices.
 - Before connecting, the desktop reads `caps` in `INFO` to determine whether requirements can be met. For example, do not push images to a peer supporting text only.
+
+### 6.6 Session Establishment
+
+The desktop is always the Noise initiator; the phone is the responder. The phone cannot tell which desktop connected before encryption starts, so the handshake is preceded by one clear frame:
+
+1. The desktop sends `IDENT_ANNOUNCE` (§3.3b) with its `dev_id` on the data channel.
+2. The phone looks the id up in its trust store:
+   - Trusted: it answers the desktop's `Noise_KK` with the stored `x25519` key, exactly as a LAN reconnect.
+   - Unknown: it answers `Noise_XX`, and after the handshake the desktop sends `IDENTITY` (§3.3a) first, then the phone sends its own. Both show the SAS for the user to compare.
+3. Either side continues with `HELLO` on the same channel; from here the session is transport-independent.
+
+`transport_tag` in the prologue (§4.1) is `0x01` for BLE. A trusted desktop whose `KK` attempt fails (the phone no longer holds its keys) disconnects; its next connection announces again and falls into the `XX` path, which produces a pairing request on both sides.
 
 ---
 
@@ -575,6 +599,7 @@ GET  /v1/rendezvous/{slot}?since=<n> → 200 {"msgs":["<b64>",...],"next":n}
 | ALPN | `xtrans/1` |
 | mDNS service | `_xtrans._udp.local` |
 | Default QUIC port | 47820 |
+| BLE session prologue announce | `IDENT_ANNOUNCE` (0x05) before Noise |
 | `MAX_FRAME_BLE` | 262144 |
 | `MAX_FRAME_LAN` | 1048576 |
 | BLE requested MTU | 517 |

@@ -1,4 +1,4 @@
-use crate::{ClipSnapshot, MobileError};
+use crate::{ClipSnapshot, DecodedClip, MobileError};
 use sha2::{Digest, Sha256};
 use xtrans_proto::consts::MAX_FRAME_BLE;
 use xtrans_proto::frame::Frame;
@@ -48,7 +48,7 @@ pub(crate) fn encode_clip_frame(clip: ClipSnapshot, req: u32) -> Result<Vec<u8>,
     })
 }
 
-pub(crate) fn decode_clip_frame(bytes: Vec<u8>) -> Result<Vec<u8>, MobileError> {
+pub(crate) fn decode_clip_frame(bytes: Vec<u8>) -> Result<DecodedClip, MobileError> {
     let frame = Frame::decode(&bytes, MAX_FRAME_BLE).map_err(|error| MobileError::Protocol {
         detail: error.to_string(),
     })?;
@@ -60,7 +60,7 @@ pub(crate) fn decode_clip_frame(bytes: Vec<u8>) -> Result<Vec<u8>, MobileError> 
     let push = msg::decode::<ClipPush>(&frame.body).map_err(|error| MobileError::Protocol {
         detail: error.to_string(),
     })?;
-    let content = push.inline.clone().ok_or_else(|| MobileError::Protocol {
+    let content = push.inline.ok_or_else(|| MobileError::Protocol {
         detail: "CLIP_PUSH has no inline content".into(),
     })?;
     if content.0.len() as u64 != push.len || Sha256::digest(&content.0).as_slice() != push.sha256 {
@@ -68,8 +68,12 @@ pub(crate) fn decode_clip_frame(bytes: Vec<u8>) -> Result<Vec<u8>, MobileError> 
             detail: "clipboard content does not match metadata".into(),
         });
     }
-    msg::encode(&push).map_err(|error| MobileError::Protocol {
-        detail: error.to_string(),
+    Ok(DecodedClip {
+        content: content.0,
+        mime: push.mime,
+        timestamp_ms: push.ts,
+        req: push.req,
+        sha256: push.sha256.to_vec(),
     })
 }
 
@@ -131,9 +135,10 @@ mod tests {
     #[test]
     fn kotlin_can_round_trip_rust_cbor() {
         let encoded = encode_clip_frame(clip(), 42).unwrap();
-        let body = decode_clip_frame(encoded).unwrap();
-        let decoded = msg::decode::<ClipPush>(&body).unwrap();
-        assert_eq!(decoded.inline.unwrap().0, clip().content);
+        let decoded = decode_clip_frame(encoded).unwrap();
+        assert_eq!(decoded.content, clip().content);
+        assert_eq!(decoded.mime, clip().mime);
+        assert_eq!(decoded.timestamp_ms, clip().timestamp_ms);
         assert_eq!(decoded.req, 42);
     }
 

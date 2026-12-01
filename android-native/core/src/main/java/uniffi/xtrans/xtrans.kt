@@ -721,24 +721,24 @@ internal interface UniffiCallbackInterfacePlatformFileStoreMethod0 : com.sun.jna
     fun callback(`uniffiHandle`: Long,`path`: RustBuffer.ByValue,`offset`: Long,`length`: Int,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfacePlatformFileStoreMethod1 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`offer`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfacePlatformFileStoreMethod2 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`transferId`: Long,`index`: Int,`data`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
-}
-internal interface UniffiCallbackInterfacePlatformFileStoreMethod3 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`transferId`: Long,`success`: Byte,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`path`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfacePlatformGattServerMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`infoCbor`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfacePlatformGattServerMethod1 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`peerId`: RustBuffer.ByValue,`frame`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`peerId`: RustBuffer.ByValue,`ctrl`: Byte,`fragment`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfacePlatformGattServerMethod2 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`peerId`: RustBuffer.ByValue,`credits`: Short,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfacePlatformGattServerMethod3 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`peerId`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfacePlatformGattServerMethod4 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfacePlatformNsdMethod0 : com.sun.jna.Callback {
@@ -797,58 +797,58 @@ internal open class UniffiVTableCallbackInterfacePlatformClipboard(
     }
 
 }
-@Structure.FieldOrder("uniffiFree", "uniffiClone", "readChunk", "begin", "writeChunk", "finish")
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "readChunk", "receiveDir", "commit")
 internal open class UniffiVTableCallbackInterfacePlatformFileStore(
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
     @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
     @JvmField internal var `readChunk`: UniffiCallbackInterfacePlatformFileStoreMethod0? = null,
-    @JvmField internal var `begin`: UniffiCallbackInterfacePlatformFileStoreMethod1? = null,
-    @JvmField internal var `writeChunk`: UniffiCallbackInterfacePlatformFileStoreMethod2? = null,
-    @JvmField internal var `finish`: UniffiCallbackInterfacePlatformFileStoreMethod3? = null,
+    @JvmField internal var `receiveDir`: UniffiCallbackInterfacePlatformFileStoreMethod1? = null,
+    @JvmField internal var `commit`: UniffiCallbackInterfacePlatformFileStoreMethod2? = null,
 ) : Structure() {
     class UniffiByValue(
         `uniffiFree`: UniffiCallbackInterfaceFree? = null,
         `uniffiClone`: UniffiCallbackInterfaceClone? = null,
         `readChunk`: UniffiCallbackInterfacePlatformFileStoreMethod0? = null,
-        `begin`: UniffiCallbackInterfacePlatformFileStoreMethod1? = null,
-        `writeChunk`: UniffiCallbackInterfacePlatformFileStoreMethod2? = null,
-        `finish`: UniffiCallbackInterfacePlatformFileStoreMethod3? = null,
-    ): UniffiVTableCallbackInterfacePlatformFileStore(`uniffiFree`,`uniffiClone`,`readChunk`,`begin`,`writeChunk`,`finish`,), Structure.ByValue
+        `receiveDir`: UniffiCallbackInterfacePlatformFileStoreMethod1? = null,
+        `commit`: UniffiCallbackInterfacePlatformFileStoreMethod2? = null,
+    ): UniffiVTableCallbackInterfacePlatformFileStore(`uniffiFree`,`uniffiClone`,`readChunk`,`receiveDir`,`commit`,), Structure.ByValue
 
    internal fun uniffiSetValue(other: UniffiVTableCallbackInterfacePlatformFileStore) {
         `uniffiFree` = other.`uniffiFree`
         `uniffiClone` = other.`uniffiClone`
         `readChunk` = other.`readChunk`
-        `begin` = other.`begin`
-        `writeChunk` = other.`writeChunk`
-        `finish` = other.`finish`
+        `receiveDir` = other.`receiveDir`
+        `commit` = other.`commit`
     }
 
 }
-@Structure.FieldOrder("uniffiFree", "uniffiClone", "start", "send", "notifyCredit", "stop")
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "start", "sendFragment", "notifyCredit", "disconnect", "stop")
 internal open class UniffiVTableCallbackInterfacePlatformGattServer(
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
     @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
     @JvmField internal var `start`: UniffiCallbackInterfacePlatformGattServerMethod0? = null,
-    @JvmField internal var `send`: UniffiCallbackInterfacePlatformGattServerMethod1? = null,
+    @JvmField internal var `sendFragment`: UniffiCallbackInterfacePlatformGattServerMethod1? = null,
     @JvmField internal var `notifyCredit`: UniffiCallbackInterfacePlatformGattServerMethod2? = null,
-    @JvmField internal var `stop`: UniffiCallbackInterfacePlatformGattServerMethod3? = null,
+    @JvmField internal var `disconnect`: UniffiCallbackInterfacePlatformGattServerMethod3? = null,
+    @JvmField internal var `stop`: UniffiCallbackInterfacePlatformGattServerMethod4? = null,
 ) : Structure() {
     class UniffiByValue(
         `uniffiFree`: UniffiCallbackInterfaceFree? = null,
         `uniffiClone`: UniffiCallbackInterfaceClone? = null,
         `start`: UniffiCallbackInterfacePlatformGattServerMethod0? = null,
-        `send`: UniffiCallbackInterfacePlatformGattServerMethod1? = null,
+        `sendFragment`: UniffiCallbackInterfacePlatformGattServerMethod1? = null,
         `notifyCredit`: UniffiCallbackInterfacePlatformGattServerMethod2? = null,
-        `stop`: UniffiCallbackInterfacePlatformGattServerMethod3? = null,
-    ): UniffiVTableCallbackInterfacePlatformGattServer(`uniffiFree`,`uniffiClone`,`start`,`send`,`notifyCredit`,`stop`,), Structure.ByValue
+        `disconnect`: UniffiCallbackInterfacePlatformGattServerMethod3? = null,
+        `stop`: UniffiCallbackInterfacePlatformGattServerMethod4? = null,
+    ): UniffiVTableCallbackInterfacePlatformGattServer(`uniffiFree`,`uniffiClone`,`start`,`sendFragment`,`notifyCredit`,`disconnect`,`stop`,), Structure.ByValue
 
    internal fun uniffiSetValue(other: UniffiVTableCallbackInterfacePlatformGattServer) {
         `uniffiFree` = other.`uniffiFree`
         `uniffiClone` = other.`uniffiClone`
         `start` = other.`start`
-        `send` = other.`send`
+        `sendFragment` = other.`sendFragment`
         `notifyCredit` = other.`notifyCredit`
+        `disconnect` = other.`disconnect`
         `stop` = other.`stop`
     }
 
@@ -933,13 +933,15 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_xtrans_mobile_checksum_method_mobileengine_accept_file(
     ): Int
+    external fun uniffi_xtrans_mobile_checksum_method_mobileengine_ble_disconnected(
+    ): Int
+    external fun uniffi_xtrans_mobile_checksum_method_mobileengine_ble_packet(
+    ): Int
     external fun uniffi_xtrans_mobile_checksum_method_mobileengine_confirm_pairing(
     ): Int
     external fun uniffi_xtrans_mobile_checksum_method_mobileengine_device_id(
     ): Int
     external fun uniffi_xtrans_mobile_checksum_method_mobileengine_discovered(
-    ): Int
-    external fun uniffi_xtrans_mobile_checksum_method_mobileengine_file_chunk(
     ): Int
     external fun uniffi_xtrans_mobile_checksum_method_mobileengine_peer_connected(
     ): Int
@@ -969,17 +971,17 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_xtrans_mobile_checksum_method_platformfilestore_read_chunk(
     ): Int
-    external fun uniffi_xtrans_mobile_checksum_method_platformfilestore_begin(
+    external fun uniffi_xtrans_mobile_checksum_method_platformfilestore_receive_dir(
     ): Int
-    external fun uniffi_xtrans_mobile_checksum_method_platformfilestore_write_chunk(
-    ): Int
-    external fun uniffi_xtrans_mobile_checksum_method_platformfilestore_finish(
+    external fun uniffi_xtrans_mobile_checksum_method_platformfilestore_commit(
     ): Int
     external fun uniffi_xtrans_mobile_checksum_method_platformgattserver_start(
     ): Int
-    external fun uniffi_xtrans_mobile_checksum_method_platformgattserver_send(
+    external fun uniffi_xtrans_mobile_checksum_method_platformgattserver_send_fragment(
     ): Int
     external fun uniffi_xtrans_mobile_checksum_method_platformgattserver_notify_credit(
+    ): Int
+    external fun uniffi_xtrans_mobile_checksum_method_platformgattserver_disconnect(
     ): Int
     external fun uniffi_xtrans_mobile_checksum_method_platformgattserver_stop(
     ): Int
@@ -1028,14 +1030,16 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_xtrans_mobile_fn_method_mobileengine_accept_file(`ptr`: Long,`transferId`: Long,`accepted`: Byte,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_xtrans_mobile_fn_method_mobileengine_ble_disconnected(`ptr`: Long,`peerId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_xtrans_mobile_fn_method_mobileengine_ble_packet(`ptr`: Long,`peerId`: RustBuffer.ByValue,`channel`: Byte,`fragment`: RustBuffer.ByValue,`attMtu`: Short,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_xtrans_mobile_fn_method_mobileengine_confirm_pairing(`ptr`: Long,`peerId`: RustBuffer.ByValue,`accepted`: Byte,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_xtrans_mobile_fn_method_mobileengine_device_id(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_xtrans_mobile_fn_method_mobileengine_discovered(`ptr`: Long,`peer`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_xtrans_mobile_fn_method_mobileengine_file_chunk(`ptr`: Long,`transferId`: Long,`index`: Int,uniffi_out_err: Pointer, 
-    ): RustBuffer.ByValue
     external fun uniffi_xtrans_mobile_fn_method_mobileengine_peer_connected(`ptr`: Long,`peerId`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_xtrans_mobile_fn_method_mobileengine_poll_clipboard(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1191,7 +1195,7 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
-    if ((lib.uniffi_xtrans_mobile_checksum_func_decode_clip_frame() and 0xFFFF) != 20917) {
+    if ((lib.uniffi_xtrans_mobile_checksum_func_decode_clip_frame() and 0xFFFF) != 29105) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_xtrans_mobile_checksum_func_encode_clip_frame() and 0xFFFF) != 21860) {
@@ -1203,6 +1207,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_xtrans_mobile_checksum_method_mobileengine_accept_file() and 0xFFFF) != 51214) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_xtrans_mobile_checksum_method_mobileengine_ble_disconnected() and 0xFFFF) != 11886) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_xtrans_mobile_checksum_method_mobileengine_ble_packet() and 0xFFFF) != 30427) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_xtrans_mobile_checksum_method_mobileengine_confirm_pairing() and 0xFFFF) != 22615) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1210,9 +1220,6 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_xtrans_mobile_checksum_method_mobileengine_discovered() and 0xFFFF) != 56693) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if ((lib.uniffi_xtrans_mobile_checksum_method_mobileengine_file_chunk() and 0xFFFF) != 7825) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_xtrans_mobile_checksum_method_mobileengine_peer_connected() and 0xFFFF) != 3056) {
@@ -1257,22 +1264,22 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_xtrans_mobile_checksum_method_platformfilestore_read_chunk() and 0xFFFF) != 601) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_xtrans_mobile_checksum_method_platformfilestore_begin() and 0xFFFF) != 45647) {
+    if ((lib.uniffi_xtrans_mobile_checksum_method_platformfilestore_receive_dir() and 0xFFFF) != 51566) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_xtrans_mobile_checksum_method_platformfilestore_write_chunk() and 0xFFFF) != 16972) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if ((lib.uniffi_xtrans_mobile_checksum_method_platformfilestore_finish() and 0xFFFF) != 45220) {
+    if ((lib.uniffi_xtrans_mobile_checksum_method_platformfilestore_commit() and 0xFFFF) != 37981) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_xtrans_mobile_checksum_method_platformgattserver_start() and 0xFFFF) != 45012) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_xtrans_mobile_checksum_method_platformgattserver_send() and 0xFFFF) != 27559) {
+    if ((lib.uniffi_xtrans_mobile_checksum_method_platformgattserver_send_fragment() and 0xFFFF) != 55025) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_xtrans_mobile_checksum_method_platformgattserver_notify_credit() and 0xFFFF) != 54302) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_xtrans_mobile_checksum_method_platformgattserver_disconnect() and 0xFFFF) != 13234) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_xtrans_mobile_checksum_method_platformgattserver_stop() and 0xFFFF) != 42814) {
@@ -1479,6 +1486,33 @@ private class JavaLangRefCleanable(
     val cleanable: java.lang.ref.Cleaner.Cleanable
 ) : UniffiCleaner.Cleanable {
     override fun clean() = cleanable.clean()
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterUByte: FfiConverter<UByte, Byte> {
+    override fun lift(value: Byte): UByte {
+        return value.toUByte()
+    }
+
+    fun lift(value: Int): UByte {
+        return value.toUByte()
+    }
+
+    override fun read(buf: ByteBuffer): UByte {
+        return lift(buf.get())
+    }
+
+    override fun lower(value: UByte): Byte {
+        return value.toByte()
+    }
+
+    override fun allocationSize(value: UByte) = 1UL
+
+    override fun write(value: UByte, buf: ByteBuffer) {
+        buf.put(value.toByte())
+    }
 }
 
 /**
@@ -1753,13 +1787,22 @@ public interface MobileEngineInterface {
     
     fun `acceptFile`(`transferId`: kotlin.ULong, `accepted`: kotlin.Boolean)
     
+    /**
+     * The central disconnected; its link is gone.
+     */
+    fun `bleDisconnected`(`peerId`: kotlin.String)
+    
+    /**
+     * Hands one GATT write from a central to the BLE link. `channel` is 0 for
+     * CTRL, 1 for DATA, and 2 for CREDIT.
+     */
+    fun `blePacket`(`peerId`: kotlin.String, `channel`: kotlin.UByte, `fragment`: kotlin.ByteArray, `attMtu`: kotlin.UShort)
+    
     fun `confirmPairing`(`peerId`: kotlin.String, `accepted`: kotlin.Boolean)
     
     fun `deviceId`(): kotlin.String
     
     fun `discovered`(`peer`: PeerAddr)
-    
-    fun `fileChunk`(`transferId`: kotlin.ULong, `index`: kotlin.UInt): kotlin.ByteArray
     
     fun `peerConnected`(`peerId`: kotlin.String, `name`: kotlin.String)
     
@@ -1919,6 +1962,42 @@ open class MobileEngine: Disposable, AutoCloseable, MobileEngineInterface
     
 
     
+    /**
+     * The central disconnected; its link is gone.
+     */override fun `bleDisconnected`(`peerId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_xtrans_mobile_fn_method_mobileengine_ble_disconnected(
+        it,
+        
+        FfiConverterString.lower(`peerId`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Hands one GATT write from a central to the BLE link. `channel` is 0 for
+     * CTRL, 1 for DATA, and 2 for CREDIT.
+     */override fun `blePacket`(`peerId`: kotlin.String, `channel`: kotlin.UByte, `fragment`: kotlin.ByteArray, `attMtu`: kotlin.UShort)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_xtrans_mobile_fn_method_mobileengine_ble_packet(
+        it,
+        
+        FfiConverterString.lower(`peerId`),
+        FfiConverterUByte.lower(`channel`),
+        FfiConverterByteArray.lower(`fragment`),
+        FfiConverterUShort.lower(`attMtu`),_status)
+}
+    }
+    
+    
+
+    
     @Throws(MobileException::class)override fun `confirmPairing`(`peerId`: kotlin.String, `accepted`: kotlin.Boolean)
         = 
     callWithHandle {
@@ -1958,22 +2037,6 @@ open class MobileEngine: Disposable, AutoCloseable, MobileEngineInterface
 }
     }
     
-    
-
-    
-    @Throws(MobileException::class)override fun `fileChunk`(`transferId`: kotlin.ULong, `index`: kotlin.UInt): kotlin.ByteArray {
-            return FfiConverterByteArray.lift(
-    callWithHandle {
-    uniffiRustCallWithError(MobileException) { _status ->
-    UniffiLib.uniffi_xtrans_mobile_fn_method_mobileengine_file_chunk(
-        it,
-        
-        FfiConverterULong.lower(`transferId`),
-        FfiConverterUInt.lower(`index`),_status)
-}
-    }
-    )
-    }
     
 
     
@@ -2182,6 +2245,59 @@ public object FfiConverterTypeClipSnapshot: FfiConverterRustBuffer<ClipSnapshot>
             FfiConverterByteArray.write(value.`content`, buf)
             FfiConverterString.write(value.`mime`, buf)
             FfiConverterULong.write(value.`timestampMs`, buf)
+    }
+}
+
+
+
+data class DecodedClip (
+    var `content`: kotlin.ByteArray
+    , 
+    var `mime`: kotlin.String
+    , 
+    var `timestampMs`: kotlin.ULong
+    , 
+    var `req`: kotlin.UInt
+    , 
+    var `sha256`: kotlin.ByteArray
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeDecodedClip: FfiConverterRustBuffer<DecodedClip> {
+    override fun read(buf: ByteBuffer): DecodedClip {
+        return DecodedClip(
+            FfiConverterByteArray.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: DecodedClip) = (
+            FfiConverterByteArray.allocationSize(value.`content`) +
+            FfiConverterString.allocationSize(value.`mime`) +
+            FfiConverterULong.allocationSize(value.`timestampMs`) +
+            FfiConverterUInt.allocationSize(value.`req`) +
+            FfiConverterByteArray.allocationSize(value.`sha256`)
+    )
+
+    override fun write(value: DecodedClip, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`content`, buf)
+            FfiConverterString.write(value.`mime`, buf)
+            FfiConverterULong.write(value.`timestampMs`, buf)
+            FfiConverterUInt.write(value.`req`, buf)
+            FfiConverterByteArray.write(value.`sha256`, buf)
     }
 }
 
@@ -3135,11 +3251,9 @@ public interface PlatformFileStore {
     
     fun `readChunk`(`path`: kotlin.String, `offset`: kotlin.ULong, `length`: kotlin.UInt): kotlin.ByteArray
     
-    fun `begin`(`offer`: IncomingFile)
+    fun `receiveDir`(): kotlin.String
     
-    fun `writeChunk`(`transferId`: kotlin.ULong, `index`: kotlin.UInt, `data`: kotlin.ByteArray)
-    
-    fun `finish`(`transferId`: kotlin.ULong, `success`: kotlin.Boolean)
+    fun `commit`(`path`: kotlin.String, `name`: kotlin.String)
     
     companion object
 }
@@ -3167,15 +3281,14 @@ internal object uniffiCallbackInterfacePlatformFileStore {
             )
         }
     }
-    internal object `begin`: UniffiCallbackInterfacePlatformFileStoreMethod1 {
-        override fun callback(`uniffiHandle`: Long,`offer`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+    internal object `receiveDir`: UniffiCallbackInterfacePlatformFileStoreMethod1 {
+        override fun callback(`uniffiHandle`: Long,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypePlatformFileStore.handleMap.get(uniffiHandle)
             val makeCall = { ->
-                uniffiObj.`begin`(
-                    FfiConverterTypeIncomingFile.lift(`offer`),
+                uniffiObj.`receiveDir`(
                 )
             }
-            val writeReturn = { _: Unit -> Unit }
+            val writeReturn = { value: kotlin.String -> uniffiOutReturn.setValue(FfiConverterString.lower(value)) }
             uniffiTraitInterfaceCallWithError(
                 uniffiCallStatus,
                 makeCall,
@@ -3184,32 +3297,13 @@ internal object uniffiCallbackInterfacePlatformFileStore {
             )
         }
     }
-    internal object `writeChunk`: UniffiCallbackInterfacePlatformFileStoreMethod2 {
-        override fun callback(`uniffiHandle`: Long,`transferId`: Long,`index`: Int,`data`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+    internal object `commit`: UniffiCallbackInterfacePlatformFileStoreMethod2 {
+        override fun callback(`uniffiHandle`: Long,`path`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypePlatformFileStore.handleMap.get(uniffiHandle)
             val makeCall = { ->
-                uniffiObj.`writeChunk`(
-                    FfiConverterULong.lift(`transferId`),
-                    FfiConverterUInt.lift(`index`),
-                    FfiConverterByteArray.lift(`data`),
-                )
-            }
-            val writeReturn = { _: Unit -> Unit }
-            uniffiTraitInterfaceCallWithError(
-                uniffiCallStatus,
-                makeCall,
-                writeReturn,
-                { e: MobileException -> FfiConverterTypeMobileError.lower(e) }
-            )
-        }
-    }
-    internal object `finish`: UniffiCallbackInterfacePlatformFileStoreMethod3 {
-        override fun callback(`uniffiHandle`: Long,`transferId`: Long,`success`: Byte,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
-            val uniffiObj = FfiConverterTypePlatformFileStore.handleMap.get(uniffiHandle)
-            val makeCall = { ->
-                uniffiObj.`finish`(
-                    FfiConverterULong.lift(`transferId`),
-                    FfiConverterBoolean.lift(`success`),
+                uniffiObj.`commit`(
+                    FfiConverterString.lift(`path`),
+                    FfiConverterString.lift(`name`),
                 )
             }
             val writeReturn = { _: Unit -> Unit }
@@ -3238,9 +3332,8 @@ internal object uniffiCallbackInterfacePlatformFileStore {
         uniffiFree,
         uniffiClone,
         `readChunk`,
-        `begin`,
-        `writeChunk`,
-        `finish`,
+        `receiveDir`,
+        `commit`,
     )
 
     // Registers the foreign callback with the Rust side.
@@ -3265,9 +3358,14 @@ public interface PlatformGattServer {
     
     fun `start`(`infoCbor`: kotlin.ByteArray)
     
-    fun `send`(`peerId`: kotlin.String, `frame`: kotlin.ByteArray)
+    /**
+     * Sends one fragment; `ctrl` picks the control characteristic, otherwise data.
+     */
+    fun `sendFragment`(`peerId`: kotlin.String, `ctrl`: kotlin.Boolean, `fragment`: kotlin.ByteArray)
     
     fun `notifyCredit`(`peerId`: kotlin.String, `credits`: kotlin.UShort)
+    
+    fun `disconnect`(`peerId`: kotlin.String)
     
     fun `stop`()
     
@@ -3295,13 +3393,14 @@ internal object uniffiCallbackInterfacePlatformGattServer {
             )
         }
     }
-    internal object `send`: UniffiCallbackInterfacePlatformGattServerMethod1 {
-        override fun callback(`uniffiHandle`: Long,`peerId`: RustBuffer.ByValue,`frame`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+    internal object `sendFragment`: UniffiCallbackInterfacePlatformGattServerMethod1 {
+        override fun callback(`uniffiHandle`: Long,`peerId`: RustBuffer.ByValue,`ctrl`: Byte,`fragment`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypePlatformGattServer.handleMap.get(uniffiHandle)
             val makeCall = { ->
-                uniffiObj.`send`(
+                uniffiObj.`sendFragment`(
                     FfiConverterString.lift(`peerId`),
-                    FfiConverterByteArray.lift(`frame`),
+                    FfiConverterBoolean.lift(`ctrl`),
+                    FfiConverterByteArray.lift(`fragment`),
                 )
             }
             val writeReturn = { _: Unit -> Unit }
@@ -3331,7 +3430,19 @@ internal object uniffiCallbackInterfacePlatformGattServer {
             )
         }
     }
-    internal object `stop`: UniffiCallbackInterfacePlatformGattServerMethod3 {
+    internal object `disconnect`: UniffiCallbackInterfacePlatformGattServerMethod3 {
+        override fun callback(`uniffiHandle`: Long,`peerId`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypePlatformGattServer.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`disconnect`(
+                    FfiConverterString.lift(`peerId`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `stop`: UniffiCallbackInterfacePlatformGattServerMethod4 {
         override fun callback(`uniffiHandle`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypePlatformGattServer.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -3359,8 +3470,9 @@ internal object uniffiCallbackInterfacePlatformGattServer {
         uniffiFree,
         uniffiClone,
         `start`,
-        `send`,
+        `sendFragment`,
         `notifyCredit`,
+        `disconnect`,
         `stop`,
     )
 
@@ -3680,8 +3792,8 @@ public object FfiConverterMapStringString: FfiConverterRustBuffer<Map<kotlin.Str
         }
     }
 }
-    @Throws(MobileException::class) fun `decodeClipFrame`(`frame`: kotlin.ByteArray): kotlin.ByteArray {
-            return FfiConverterByteArray.lift(
+    @Throws(MobileException::class) fun `decodeClipFrame`(`frame`: kotlin.ByteArray): DecodedClip {
+            return FfiConverterTypeDecodedClip.lift(
     uniffiRustCallWithError(MobileException) { _status ->
     UniffiLib.uniffi_xtrans_mobile_fn_func_decode_clip_frame(
     

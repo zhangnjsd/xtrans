@@ -6,19 +6,23 @@
 //! the inbox table and the peer task from [`crate::net`].
 
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use tokio::sync::watch;
 
 use btleplug::api::Peripheral as _;
 use xtrans_engine::io::{FrameIo, IoFuture};
-use xtrans_lan::TrustStore;
 use xtrans_link_ble::BleCentral;
 use xtrans_proto::{
     consts::transport,
     frame::Frame,
     msg::{Hello, Message as _, TransferData},
 };
-use xtrans_session::{HelloProfile, SessionCore, SessionError};
+use xtrans_session::{HelloProfile, PairingRequest, SessionCore, SessionError};
 
 use crate::net::{self, Ctx, Inbox, PeerSession};
+
+/// How long the user may take to compare the SAS before the pairing lapses.
+const PUMP_INTERVAL: Duration = Duration::from_millis(50);
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How often the desktop looks for nearby phones.
 const SCAN_INTERVAL: Duration = Duration::from_secs(10);
@@ -75,40 +79,158 @@ async fn connect_device(
         .ok_or(Error::DeviceGone)?;
     let (info, link) = central.connect(peripheral).await?;
     let peer_id = info.dev_id;
-    if inboxes.lock().unwrap().contains_key(&peer_id) {
+    if net::has_transport(inboxes, peer_id, xtrans_routing::Transport::Ble)
+        || ctx.pending_pairings.lock().unwrap().contains_key(&peer_id)
+    {
         return Ok(());
     }
-    let Some(trusted) = ctx
-        .trust
-        .get(&peer_id)
-        .map_err(|error| Error::Lan(error.to_string()))?
-    else {
-        tracing::debug!(peer = %net::display_id(peer_id), "untrusted BLE device; pair over LAN first");
-        return Ok(());
-    };
-    tracing::debug!(peer = %net::display_id(peer_id), name = %info.name, "BLE device connected");
-    let core = SessionCore::reconnect_initiator(
-        Box::new(link),
-        &ctx.identity,
-        transport::BLE,
-        peer_id,
-        &trusted.x25519,
-    )
-    .await?;
-    let mut core = core;
-    core.set_peer_certificate(Vec::new());
-    let profile = HelloProfile::detect("xtrans");
-    core.exchange_hello(&ctx.identity, &profile).await?;
-    let peer_hello = core.peer_hello().clone();
-    let peer_id = core.peer_id();
-    let session = BleSession {
-        core: Arc::new(tokio::sync::Mutex::new(core)),
-        deferred: Arc::default(),
-        peer_id,
-        peer_hello,
-    };
-    net::spawn_peer(ctx, inboxes, session);
+    let mut link = link;
+    // The phone cannot tell which desktop connected until the handshake
+    // starts; the announce frame selects `KK` for a trusted pair and `XX`
+    // otherwise.
+    SessionCore::announce(&mut link, ctx.identity.device_id()).await?;
+    let stream: Box<dyn xtrans_session::ByteStream> = Box::new(link);
+    let profile = HelloProfile::detect(&ctx.device_name);
+    match xtrans_lan::TrustStore::get(&ctx.trust, &peer_id)
+        .ok()
+        .flatten()
+    {
+        Some(trusted) => {
+            tracing::debug!(peer = %net::display_id(peer_id), name = %info.name, "BLE device connected");
+            let mut core = SessionCore::reconnect_initiator(
+                stream,
+                &ctx.identity,
+                transport::BLE,
+                peer_id,
+                &trusted.x25519,
+            )
+            .await?;
+            core.set_peer_certificate(Vec::new());
+            core.exchange_hello(&ctx.identity, &profile).await?;
+            net::spawn_peer(
+                ctx,
+                inboxes,
+                Box::new(BleSession::new(core)) as Box<dyn PeerSession>,
+            );
+        }
+        None => {
+            tracing::debug!(peer = %net::display_id(peer_id), name = %info.name, "untrusted BLE device; pairing");
+            let (core, mut request) = SessionCore::pair_initiator(
+                stream,
+                &ctx.identity,
+                transport::BLE,
+                peer_id,
+                Vec::new(),
+            )
+            .await?;
+            let mut core = core;
+            core.send_identity(&ctx.identity).await?;
+            core.receive_identity().await?;
+            request.certificate_der = core.peer_certificate().to_vec();
+            net::begin_pairing(ctx, Box::new(PendingBlePairing::new(core, request)));
+        }
+    }
     Ok(())
+}
+
+/// A finished BLE `XX` handshake waiting for the user's SAS decision.
+struct PendingBlePairing {
+    session: BleSession,
+    request: PairingRequest,
+    pump: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>,
+}
+
+impl PendingBlePairing {
+    fn new(core: SessionCore, request: PairingRequest) -> Self {
+        let session = BleSession::new(core);
+        // While the user compares the code nobody reads from the link, yet
+        // the phone keeps sending (HELLO after its own confirmation) and
+        // needs credits to do so.
+        let core = session.core.clone();
+        let (stop, mut stopped) = watch::channel(false);
+        let pump = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stopped.changed() => break,
+                    _ = tokio::time::sleep(PUMP_INTERVAL) => {
+                        if core.lock().await.pump().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            session,
+            request,
+            pump: Some((stop, pump)),
+        }
+    }
+
+    async fn stop_pump(&mut self) {
+        if let Some((stop, handle)) = self.pump.take() {
+            let _ = stop.send(true);
+            let _ = handle.await;
+        }
+    }
+}
+
+impl net::PendingPair for PendingBlePairing {
+    fn request(&self) -> &PairingRequest {
+        &self.request
+    }
+
+    fn peer_name(&self) -> String {
+        // The name arrives with HELLO after confirmation.
+        let id = net::display_id(self.request.peer_id);
+        format!("device {}", &id.replace('-', "")[..8])
+    }
+
+    fn transport(&self) -> &'static str {
+        "ble"
+    }
+
+    fn close(self: Box<Self>) {
+        let this = *self;
+        this.session.close_link();
+        drop(this.pump);
+    }
+
+    fn complete(
+        self: Box<Self>,
+        ctx: Ctx,
+        profile: HelloProfile,
+    ) -> Pin<Box<dyn Future<Output = net::Result<Box<dyn PeerSession>>> + Send>> {
+        Box::pin(async move {
+            let mut this = *self;
+            this.stop_pump().await;
+            let mut session = this.session;
+            {
+                let mut core = session.core.lock().await;
+                tokio::time::timeout(
+                    PAIRING_TIMEOUT,
+                    core.exchange_hello(&ctx.identity, &profile),
+                )
+                .await
+                .map_err(|_| SessionError::Timeout(PAIRING_TIMEOUT))??;
+                session.peer_id = core.peer_id();
+                session.peer_hello = core.peer_hello().clone();
+            }
+            let ed25519 = xtrans_lan::session::certificate_ed25519(&this.request.certificate_der)?;
+            xtrans_lan::TrustStore::put(
+                ctx.trust.as_ref(),
+                &xtrans_lan::TrustedPeer {
+                    device_id: session.peer_id,
+                    ed25519,
+                    x25519: this.request.peer_x25519,
+                    name: session.peer_hello.name.clone(),
+                    platform: session.peer_hello.plat,
+                    capabilities: session.peer_hello.caps.bits(),
+                },
+            )?;
+            Ok(Box::new(session) as Box<dyn PeerSession>)
+        })
+    }
 }
 
 /// A Noise session over a BLE link. BLE has no separate data stream, so
@@ -120,6 +242,26 @@ pub(crate) struct BleSession {
     deferred: Arc<std::sync::Mutex<Vec<Frame>>>,
     peer_id: [u8; 8],
     peer_hello: Hello,
+}
+
+impl BleSession {
+    /// Disconnects the GATT central so the phone drops its link table entry
+    /// and a later connection starts from a fresh link.
+    fn close_link(&self) {
+        let core = self.core.clone();
+        tokio::spawn(async move {
+            core.lock().await.close().await;
+        });
+    }
+
+    fn new(core: SessionCore) -> Self {
+        Self {
+            peer_id: core.peer_id(),
+            peer_hello: core.peer_hello().clone(),
+            core: Arc::new(tokio::sync::Mutex::new(core)),
+            deferred: Arc::default(),
+        }
+    }
 }
 
 impl PeerSession for BleSession {
@@ -178,7 +320,9 @@ impl PeerSession for BleSession {
         Box::pin(async move { Ok(io) })
     }
 
-    fn close(self) {}
+    fn close(self: Box<Self>) {
+        self.close_link();
+    }
 }
 
 /// A data "stream" over BLE: transfer chunks travel on the session channel
@@ -233,7 +377,6 @@ fn session_error(error: SessionError) -> xtrans_lan::Error {
 enum Error {
     Ble(xtrans_link_ble::Error),
     Session(SessionError),
-    Lan(String),
     DeviceGone,
 }
 
@@ -242,7 +385,6 @@ impl std::fmt::Display for Error {
         match self {
             Self::Ble(error) => write!(f, "BLE operation failed: {error}"),
             Self::Session(error) => write!(f, "{error}"),
-            Self::Lan(message) => write!(f, "trust store failed: {message}"),
             Self::DeviceGone => write!(f, "device disappeared before connecting"),
         }
     }

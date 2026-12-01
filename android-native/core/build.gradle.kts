@@ -38,7 +38,20 @@ tasks.register<BuildRustTask>("buildRust") {
     this.mode = mode
 }
 
+// The JVM encoding test loads the host build of the native library that
+// build-bindings.sh copies into build/host-lib; AGP drops non-resource files
+// from the test resource merge, so the path goes to JNA directly.
+tasks.withType<Test>().configureEach {
+    val hostLibrary = layout.projectDirectory.file("build/host-lib/libxtrans_mobile.so")
+    doFirst {
+        if (!hostLibrary.asFile.isFile) throw GradleException("run android-native/build-bindings.sh first")
+    }
+    systemProperty("uniffi.component.xtrans.libraryOverride", hostLibrary.asFile.absolutePath)
+}
+
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("net.java.dev.jna:jna:5.17.0")
     implementation("net.java.dev.jna:jna:5.17.0@aar")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")

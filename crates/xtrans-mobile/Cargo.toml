@@ -9,6 +9,7 @@ crate-type = ["lib", "cdylib"]
 
 [dependencies]
 blake3 = "1.8.8"
+async-trait = "0.1.89"
 ciborium = "0.2.2"
 rand = "0.10.0"
 serde = { version = "1.0.228", features = ["derive"] }
@@ -17,8 +18,11 @@ thiserror = "2.0.17"
 uniffi = { version = "0.33.0", features = ["cli"] }
 tokio = { version = "1.48.0", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
 xtrans-core = { path = "../xtrans-core" }
+xtrans-engine = { path = "../xtrans-engine" }
 xtrans-proto = { path = "../xtrans-proto" }
 xtrans-lan = { path = "../xtrans-lan" }
+xtrans-link-ble = { path = "../xtrans-link-ble" }
+xtrans-session = { path = "../xtrans-session" }
 
 [[bin]]
 name = "uniffi-bindgen"

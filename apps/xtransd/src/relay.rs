@@ -107,7 +107,7 @@ impl PeerSession for RelayPeer {
         Box::pin(async move { Ok(Box::new(data) as Box<dyn FrameIo>) })
     }
 
-    fn close(self) {}
+    fn close(self: Box<Self>) {}
 }
 
 fn relay_error<E: std::fmt::Display>(error: E) -> xtrans_lan::Error {

@@ -104,6 +104,39 @@ fn credit_window_blocks_and_accepts_incremental_grants() {
 }
 
 #[test]
+fn credit_replenisher_tops_up_the_sender_before_it_runs_dry() {
+    let mut replenisher = CreditReplenisher::default();
+    // Start with the sender's initial grant and replay every fragment: the
+    // balance must stay positive the whole time, and the first grant comes as
+    // soon as the balance reaches the low-water mark (fragment 6: 8 - 6 = 2).
+    let mut balance = INITIAL_CREDITS as i64;
+    let mut first_grant = None;
+    let mut grants = 0;
+    for received in 1..=400 {
+        match replenisher.consumed() {
+            None => {}
+            Some(grant) => {
+                grants += 1;
+                balance += grant as i64;
+                if first_grant.is_none() {
+                    first_grant = Some((received, ()));
+                }
+            }
+        }
+        balance -= 1;
+        assert!(balance >= 0, "sender ran dry after {received} fragments");
+    }
+    assert_eq!(first_grant.map(|(received, _)| received), Some(6));
+    // The sender never holds more than the window: 8 initial, 8 per grant,
+    // and the receiver only grants when the balance is nearly spent.
+    assert!(
+        balance <= CREDIT_BATCH as i64,
+        "balance {balance} exceeds the window"
+    );
+    assert!(grants > 40, "only {grants} grants in 400 fragments");
+}
+
+#[test]
 fn capacity_and_peer_capabilities_are_enforced() {
     assert!(check_capacity(ClipKind::Text, MAX_TEXT, None).is_ok());
     assert!(check_capacity(ClipKind::Image, MAX_IMAGE, None).is_ok());

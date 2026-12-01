@@ -10,7 +10,7 @@ pub mod trust;
 pub use discovery::{DiscoveredPeer, Discovery};
 pub use engine_io::{ControlIo, DataIo};
 pub use error::{Error, LanError, Result};
-pub use quic::endpoint_pair;
+pub use quic::{endpoint_on_socket, endpoint_pair};
 pub use quinn::Endpoint;
 pub use service::{Incoming, LanService};
 pub use session::{Session, certificate_ed25519};

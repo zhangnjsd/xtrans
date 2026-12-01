@@ -72,6 +72,26 @@ pub fn endpoint_pair(identity: &Identity) -> Result<(Endpoint, SocketAddr)> {
     endpoint(identity, Some(server))
 }
 
+/// Builds an endpoint on an existing socket, for callers that bind the port
+/// themselves (NAT traversal). With `listen` the endpoint also accepts
+/// connections.
+pub fn endpoint_on_socket(
+    identity: &Identity,
+    socket: std::net::UdpSocket,
+    listen: bool,
+) -> Result<Endpoint> {
+    let server = listen.then(|| server_config(identity)).transpose()?;
+    let client = client_config(identity)?;
+    let mut endpoint = Endpoint::new(
+        Default::default(),
+        server,
+        socket,
+        quinn::default_runtime().ok_or(Error::MissingRuntime)?,
+    )?;
+    endpoint.set_default_client_config(client);
+    Ok(endpoint)
+}
+
 /// Selects the ring backend once; both ring and aws-lc-rs are in the dependency
 /// graph, so rustls cannot pick a process-wide default on its own.
 fn install_crypto_provider() {

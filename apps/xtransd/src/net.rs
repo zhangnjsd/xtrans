@@ -24,8 +24,8 @@ use xtrans_link_relay::RelayHub;
 use xtrans_proto::{
     frame::Frame,
     msg::{
-        self, ClipAck, ClipPush, Hello, Message as _, Platform, Pong, TransferAccept, TransferData,
-        TransferEnd, TransferOffer, TransferReject,
+        self, ClipAck, ClipPush, Hello, Message as _, P2pCandidates, Platform, Pong,
+        TransferAccept, TransferData, TransferEnd, TransferOffer, TransferReject,
     },
 };
 use xtrans_public::RelayClient;
@@ -35,8 +35,13 @@ const KEEPALIVE: Duration = Duration::from_secs(15);
 pub(crate) type Result<T, E = xtrans_lan::Error> = std::result::Result<T, E>;
 pub(crate) type DataIoFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Box<dyn FrameIo>>> + Send + 'a>>;
+/// Result of completing a pairing: the live session, on any transport.
+pub(crate) type PairingFuture = Pin<Box<dyn Future<Output = Result<Box<dyn PeerSession>>> + Send>>;
+/// Pairing requests waiting for the user, keyed by peer id.
+pub(crate) type PendingPairs = Arc<std::sync::Mutex<HashMap<[u8; 8], Box<dyn PendingPair>>>>;
 
 /// Instruction from the daemon to one peer task.
+#[derive(Debug)]
 pub enum Outbox {
     Clip(xtrans_proto::msg::ClipPush),
     SendFiles(Vec<PathBuf>),
@@ -50,6 +55,10 @@ pub enum Outbox {
         tid: u64,
         accept: bool,
     },
+    /// Offer our UDP candidates for a direct connection (PROTOCOL §5.7).
+    P2pOffer(xtrans_proto::msg::P2pCandidates),
+    /// Candidates answering an offer; sent over the transport that carried it.
+    P2pAnswer(xtrans_proto::msg::P2pCandidates),
 }
 
 /// Events the network layer reports back to the daemon.
@@ -84,6 +93,12 @@ pub enum NetEvent {
     PairingFailed {
         reason: String,
     },
+    /// Send `outbox` to `peer` over the relay session; used by tasks that
+    /// have no session of their own.
+    RelaySend {
+        peer: [u8; 8],
+        outbox: Outbox,
+    },
     TransferOffered {
         tid: u64,
         peer: [u8; 8],
@@ -115,10 +130,65 @@ pub enum NetEvent {
 }
 
 /// Both sides of a pairing waiting for the user's decision.
-pub(crate) struct PendingPairing {
+/// A finished `XX` handshake waiting for the user's decision.
+pub(crate) trait PendingPair: Send {
+    fn request(&self) -> &PairingRequest;
+    fn peer_name(&self) -> String;
+    /// Link name for the offline event when the pairing fails or is declined.
+    fn transport(&self) -> &'static str;
+    fn close(self: Box<Self>);
+    /// Runs the HELLO exchange after confirmation and persists trust.
+    fn complete(self: Box<Self>, ctx: Ctx, profile: HelloProfile) -> PairingFuture;
+}
+
+struct PendingPairing {
     session: Session,
     request: PairingRequest,
-    profile: HelloProfile,
+}
+
+impl PendingPair for PendingPairing {
+    fn request(&self) -> &PairingRequest {
+        &self.request
+    }
+
+    fn peer_name(&self) -> String {
+        self.session.peer_hello().name.clone()
+    }
+
+    fn transport(&self) -> &'static str {
+        "lan"
+    }
+
+    fn close(self: Box<Self>) {
+        self.session.close();
+    }
+
+    fn complete(
+        self: Box<Self>,
+        ctx: Ctx,
+        profile: HelloProfile,
+    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn PeerSession>>> + Send>> {
+        Box::pin(async move {
+            let Self { session, request } = *self;
+            let mut session = session;
+            session
+                .complete_pairing_as(&ctx.identity, true, &profile)
+                .await?;
+            let ed25519 = xtrans_lan::session::certificate_ed25519(&request.certificate_der)?;
+            xtrans_lan::TrustStore::put(
+                ctx.trust.as_ref(),
+                &TrustedPeer {
+                    device_id: request.peer_id,
+                    ed25519,
+                    x25519: request.peer_x25519,
+                    name: session.peer_hello().name.clone(),
+                    platform: session.peer_hello().plat,
+                    capabilities: session.peer_hello().caps.bits(),
+                },
+            )?;
+            Ok(Box::new(session) as Box<dyn PeerSession>)
+        })
+    }
 }
 
 /// Everything a peer task needs; cloned into each spawned task.
@@ -136,9 +206,23 @@ pub(crate) struct Ctx {
     pub(crate) router: Arc<std::sync::Mutex<xtrans_routing::RoutingEngine>>,
     /// Device name for `HELLO` on transports that pair without a LAN profile.
     pub(crate) device_name: String,
+    /// `XX` handshakes waiting for the user's decision, from any transport.
+    pub(crate) pending_pairings: PendingPairs,
     /// Rendezvous pairings waiting for the user's decision.
     pub(crate) pending_rendezvous:
         Arc<tokio::sync::Mutex<HashMap<[u8; 8], crate::rendezvous::PendingRendezvous>>>,
+    /// STUN servers for direct connections across networks.
+    pub(crate) stun_servers: Vec<std::net::SocketAddr>,
+    /// Direct connections in progress, one per peer.
+    pub(crate) p2p_pending: Arc<std::sync::Mutex<std::collections::HashSet<[u8; 8]>>>,
+    /// Answers to our `P2P_CANDIDATES` offers, by peer.
+    pub(crate) p2p_replies: Arc<
+        std::sync::Mutex<
+            HashMap<[u8; 8], tokio::sync::oneshot::Sender<xtrans_proto::msg::P2pCandidates>>,
+        >,
+    >,
+    /// Live peer sessions, shared with tasks that establish new ones.
+    pub(crate) inboxes: Inbox,
 }
 
 /// A command from the daemon: either for one peer or for the network layer itself.
@@ -178,6 +262,11 @@ pub struct NetConfig {
     pub routing_lock: Option<String>,
     /// Hysteresis from settings, in score points.
     pub routing_hysteresis: u8,
+    /// Run mDNS discovery. Without it the daemon never learns peer addresses,
+    /// so a relay is the only way to reach it.
+    pub lan_enabled: bool,
+    /// STUN servers for direct connections across networks.
+    pub stun_servers: Vec<std::net::SocketAddr>,
 }
 
 /// Settings the network tasks read while running.
@@ -210,11 +299,14 @@ pub async fn run(
             .and_then(|lock| lock.parse().ok()),
     );
     router.set_hysteresis(config.routing_hysteresis as u16 * 100);
-    let mut pending_pairings: HashMap<[u8; 8], PendingPairing> = HashMap::new();
     let mut service = LanService::new(identity.clone(), trust.clone())?;
     let profile = HelloProfile::detect(config.device_name.clone());
-    if let Err(error) = service.start_discovery(&profile.name, profile.platform, profile.caps) {
-        tracing::warn!(%error, "mDNS discovery unavailable; direct connections only");
+    if config.lan_enabled {
+        if let Err(error) = service.start_discovery(&profile.name, profile.platform, profile.caps) {
+            tracing::warn!(%error, "mDNS discovery unavailable; direct connections only");
+        }
+    } else {
+        tracing::info!("LAN discovery disabled; reachable through a relay only");
     }
     let local_id = identity.device_id();
     let _ = events.try_send(NetEvent::Listening(listen_addresses(
@@ -238,11 +330,16 @@ pub async fn run(
         relay: Arc::default(),
         router: Arc::new(std::sync::Mutex::new(router)),
         device_name: config.device_name.clone(),
+        pending_pairings: Arc::default(),
         pending_rendezvous: Arc::default(),
+        stun_servers: config.stun_servers.clone(),
+        p2p_pending: Arc::default(),
+        p2p_replies: Arc::default(),
+        inboxes: Arc::default(),
         clipboard: config.clipboard,
     };
     let mut shutdown = shutdown;
-    let inboxes: Inbox = Arc::default();
+    let inboxes: Inbox = ctx.inboxes.clone();
     let ble = crate::ble::run(ctx.clone(), inboxes.clone(), shutdown.clone());
     tokio::spawn(ble);
     let initial_relay = ctx.settings.read().unwrap().relay_url.clone();
@@ -277,10 +374,23 @@ pub async fn run(
             }
             incoming = service.endpoint().accept() => {
                 let Some(incoming) = incoming else { break };
+                let remote = incoming.remote_address();
                 match service.accept_connection(incoming, &profile).await {
                     Ok(Incoming::Trusted(session)) => spawn_peer(&ctx, &inboxes, session),
                     Ok(Incoming::Untrusted(session, request)) => {
-                        begin_pairing(&ctx, &mut pending_pairings, &profile, (session, request));
+                        begin_pairing(&ctx, Box::new(PendingPairing { session, request }));
+                    }
+                    // A trusted device that lost its trust store dials with
+                    // XX, which fails our KK answer. Pair again from this side:
+                    // the peer does not trust us and answers with XX.
+                    Err(xtrans_lan::Error::Noise(_)) => {
+                        tracing::info!(%remote, "trusted peer no longer holds our keys; pairing again");
+                        match service.pair_with(remote).await {
+                            Ok((session, request)) => {
+                                begin_pairing(&ctx, Box::new(PendingPairing { session, request }))
+                            }
+                            Err(error) => tracing::debug!(%error, "re-pairing failed"),
+                        }
                     }
                     Err(error) => tracing::debug!(%error, "incoming session rejected"),
                 }
@@ -313,7 +423,7 @@ pub async fn run(
                             }
                             continue;
                         }
-                        let Some(pending) = pending_pairings.remove(&peer_id) else {
+                        let Some(pending) = ctx.pending_pairings.lock().unwrap().remove(&peer_id) else {
                             tracing::warn!(peer = %display_id(peer_id), "pairing decision for an unknown request");
                             continue;
                         };
@@ -321,14 +431,14 @@ pub async fn run(
                         tokio::spawn(finish_pairing(ctx, pending, accept, inboxes.clone()));
                     }
                     Command::Pair(addr) => {
-                        let initiator = match service.pair_with(addr).await {
+                        let (session, request) = match service.pair_with(addr).await {
                             Ok(initiator) => initiator,
                             Err(error) => {
                                 tracing::warn!(%error, %addr, "pairing attempt failed");
                                 continue;
                             }
                         };
-                        begin_pairing(&ctx, &mut pending_pairings, &profile, initiator);
+                        begin_pairing(&ctx, Box::new(PendingPairing { session, request }));
                     }
                     Command::Connect { addr, peer_id } => {
                         // A trusted peer runs the pre-shared-key handshake and is ready right
@@ -341,22 +451,30 @@ pub async fn run(
                                 Err(error) => tracing::warn!(%error, %addr, "reconnect failed"),
                             },
                             None => {
-                                let initiator = match service.pair_with(addr).await {
+                                let (session, request) = match service.pair_with(addr).await {
                                     Ok(initiator) => initiator,
                                     Err(error) => {
                                         tracing::warn!(%error, %addr, "pairing attempt failed");
                                         continue;
                                     }
                                 };
-                                begin_pairing(&ctx, &mut pending_pairings, &profile, initiator);
+                                begin_pairing(&ctx, Box::new(PendingPairing { session, request }));
                             }
                         }
                     }
                     Command::Peer(id, outbox) => {
-                        if !inboxes.lock().unwrap().contains_key(&id)
-                            && let Some(session) = relay_fallback(&ctx, &id).await
-                        {
-                            spawn_peer(&ctx, &inboxes, session);
+                        if !inboxes.lock().unwrap().contains_key(&id) {
+                            // A trusted peer with no session: try a direct
+                            // path first, then the relay.
+                            match crate::p2p::connect(&ctx, &id).await {
+                                Ok(session) => spawn_peer(&ctx, &inboxes, session),
+                                Err(error) => {
+                                    tracing::debug!(%error, peer = %display_id(id), "direct connection unavailable");
+                                    if let Some(session) = relay_fallback(&ctx, &id).await {
+                                        spawn_peer(&ctx, &inboxes, session);
+                                    }
+                                }
+                            }
                         }
                         let chosen = route_outbox(&ctx, &inboxes, id, &outbox).await;
                         let inbox = chosen.as_ref().and_then(|chosen| {
@@ -401,29 +519,18 @@ pub async fn run(
 }
 
 /// Records a pairing that needs the user's confirmation and asks for it.
-fn begin_pairing(
-    ctx: &Ctx,
-    pending: &mut HashMap<[u8; 8], PendingPairing>,
-    profile: &HelloProfile,
-    (session, request): (Session, PairingRequest),
-) {
-    let id = request.peer_id;
-    let name = session.peer_hello().name.clone();
-    if let Some(previous) = pending.insert(
-        id,
-        PendingPairing {
-            session,
-            request: request.clone(),
-            profile: profile.clone(),
-        },
-    ) {
-        previous.session.close();
+/// Records a finished handshake so the user can confirm the SAS, and tells
+/// the UI. A new request for the same peer replaces the previous one.
+pub(crate) fn begin_pairing(ctx: &Ctx, pending: Box<dyn PendingPair>) {
+    let id = pending.request().peer_id;
+    let name = pending.peer_name();
+    let sas = pending.request().sas.clone();
+    if let Some(previous) = ctx.pending_pairings.lock().unwrap().insert(id, pending) {
+        previous.close();
     }
-    let _ = ctx.events.try_send(NetEvent::PairingRequested {
-        id,
-        name,
-        sas: request.sas,
-    });
+    let _ = ctx
+        .events
+        .try_send(NetEvent::PairingRequested { id, name, sas });
 }
 /// Live senders per peer, keyed by transport so routing can pick among them.
 pub(crate) type Inbox = Arc<
@@ -448,56 +555,26 @@ struct Outbound {
 }
 
 /// Completes the handshake after the user's decision and persists trust on accept.
-async fn finish_pairing(ctx: Ctx, pending: PendingPairing, accept: bool, inboxes: Inbox) {
-    let PendingPairing {
-        mut session,
-        request,
-        profile,
-    } = pending;
-    let id = request.peer_id;
+async fn finish_pairing(ctx: Ctx, pending: Box<dyn PendingPair>, accept: bool, inboxes: Inbox) {
+    let (id, transport) = (pending.request().peer_id, pending.transport());
     if !accept {
-        session.close();
-        let _ = ctx
-            .events
-            .send(NetEvent::PeerOffline {
-                id,
-                transport: "lan",
-            })
-            .await;
-        return;
+        pending.close();
+    } else {
+        let profile = HelloProfile::detect(&ctx.device_name);
+        match pending.complete(ctx.clone(), profile).await {
+            Ok(session) => {
+                spawn_peer(&ctx, &inboxes, session);
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error, peer = %display_id(id), %transport, "pairing failed")
+            }
+        }
     }
-    let outcome = async {
-        session
-            .complete_pairing_as(&ctx.identity, true, &profile)
-            .await?;
-        let ed25519 = xtrans_lan::session::certificate_ed25519(&request.certificate_der)?;
-        xtrans_lan::TrustStore::put(
-            &ctx.trust,
-            &TrustedPeer {
-                device_id: id,
-                ed25519,
-                x25519: request.peer_x25519,
-                name: session.peer_hello().name.clone(),
-                platform: session.peer_hello().plat,
-                capabilities: session.peer_hello().caps.bits(),
-            },
-        )?;
-        Ok::<(), xtrans_lan::Error>(())
-    }
-    .await;
-    if let Err(error) = outcome {
-        tracing::warn!(%error, peer = %display_id(id), "pairing failed");
-        session.close();
-        let _ = ctx
-            .events
-            .send(NetEvent::PeerOffline {
-                id,
-                transport: "lan",
-            })
-            .await;
-        return;
-    }
-    spawn_peer(&ctx, &inboxes, session);
+    let _ = ctx
+        .events
+        .send(NetEvent::PeerOffline { id, transport })
+        .await;
 }
 
 /// Opens an on-demand relay session to an offline trusted peer.
@@ -507,15 +584,27 @@ async fn relay_fallback(ctx: &Ctx, peer_id: &[u8; 8]) -> Option<crate::relay::Re
         .read()
         .unwrap()
         .as_ref()
-        .map(|running| running.hub.clone())?;
-    let trusted = ctx.trust.get(peer_id).ok().flatten()?;
+        .map(|running| running.hub.clone());
+    let hub = hub?;
+    let trusted = match ctx.trust.get(peer_id) {
+        Ok(trusted) => trusted,
+        Err(error) => {
+            tracing::debug!(%error, "relay fallback: trust lookup failed");
+            return None;
+        }
+    };
+    let trusted = trusted?;
     crate::relay::open_peer(&hub, &ctx.identity, &trusted)
         .inspect_err(|error| tracing::debug!(%error, "relay fallback failed"))
         .ok()
 }
 
 /// Whether the peer currently has a live session on `transport`.
-fn has_transport(inboxes: &Inbox, id: [u8; 8], transport: xtrans_routing::Transport) -> bool {
+pub(crate) fn has_transport(
+    inboxes: &Inbox,
+    id: [u8; 8],
+    transport: xtrans_routing::Transport,
+) -> bool {
     inboxes
         .lock()
         .unwrap()
@@ -572,6 +661,9 @@ async fn route_outbox(
             let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
             (size, PayloadKind::File)
         }
+        // Signalling frames are tiny and ride the relay session they
+        // arrived on; routing does not choose a transport for them.
+        Outbox::P2pOffer(_) | Outbox::P2pAnswer(_) => (0, PayloadKind::Text),
         Outbox::TransferDecision { .. } => return peers_first(inboxes, id),
     };
     let engine = ctx.router.lock().unwrap().clone();
@@ -650,9 +742,10 @@ async fn start_relay(ctx: &Ctx, inboxes: &Inbox, url: &str) {
     };
     // Every trusted peer gets a session up front: store-and-forward has no
     // incoming connection, so inbound frames need a live peer task to land in.
+    // The new hub owns every relay session, so peers that had one on the
+    // previous hub get a fresh session; the old tasks retire on their own.
     let sessions = trusted
         .into_iter()
-        .filter(|peer| !inboxes.lock().unwrap().contains_key(&peer.device_id))
         .filter_map(|peer| match crate::relay::open_peer(&hub, &ctx.identity, &peer) {
             Ok(session) => Some(session),
             Err(error) => {
@@ -803,7 +896,7 @@ async fn peer_task<S: PeerSession>(
     if let Err(error) = result {
         tracing::debug!(%error, peer = %display_id(id), "session closed");
     }
-    session.close();
+    Box::new(session).close();
 }
 
 async fn handle_command<S: PeerSession>(
@@ -869,6 +962,12 @@ async fn handle_command<S: PeerSession>(
                 .map_err(engine_error)?;
             receive_transfer(ctx, session, engine, deferred, receiver).await?;
         }
+        Outbox::P2pOffer(candidates) | Outbox::P2pAnswer(candidates) => {
+            Control(session)
+                .send(&Frame::new(P2pCandidates::TYPE, msg::encode(&candidates)?))
+                .await
+                .map_err(engine_error)?;
+        }
     }
     Ok(())
 }
@@ -918,6 +1017,7 @@ async fn handle_frame<S: PeerSession>(
 ) -> Result<(), xtrans_lan::Error> {
     match frame.message_type {
         ClipPush::TYPE => receive_clip_push(ctx, session, engine, frame).await,
+        P2pCandidates::TYPE => crate::p2p::answer(ctx, session.peer_id(), frame).await,
         TransferAccept::TYPE | TransferReject::TYPE => {
             handle_outbound_reply(ctx, session, outbound, frame).await
         }
@@ -1160,7 +1260,45 @@ pub(crate) trait PeerSession: Send {
     fn ping(&mut self) -> Pin<Box<dyn Future<Output = Result<u64>> + Send + '_>>;
     /// Opens the bulk stream for a transfer.
     fn open_data(&mut self, incoming: bool) -> DataIoFuture<'_>;
-    fn close(self);
+    fn close(self: Box<Self>);
+}
+
+impl PeerSession for Box<dyn PeerSession> {
+    fn transport(&self) -> &'static str {
+        (**self).transport()
+    }
+
+    fn peer_id(&self) -> [u8; 8] {
+        (**self).peer_id()
+    }
+
+    fn peer_hello(&self) -> Hello {
+        (**self).peer_hello()
+    }
+
+    fn send_message<'a>(
+        &'a mut self,
+        message_type: u8,
+        body: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        (**self).send_message(message_type, body)
+    }
+
+    fn respond_to_control(&mut self) -> Pin<Box<dyn Future<Output = Result<Frame>> + Send + '_>> {
+        (**self).respond_to_control()
+    }
+
+    fn ping(&mut self) -> Pin<Box<dyn Future<Output = Result<u64>> + Send + '_>> {
+        (**self).ping()
+    }
+
+    fn open_data(&mut self, incoming: bool) -> DataIoFuture<'_> {
+        (**self).open_data(incoming)
+    }
+
+    fn close(self: Box<Self>) {
+        (*self).close()
+    }
 }
 
 impl PeerSession for Session {
@@ -1203,7 +1341,7 @@ impl PeerSession for Session {
         })
     }
 
-    fn close(self) {
+    fn close(self: Box<Self>) {
         Session::close(&self);
     }
 }

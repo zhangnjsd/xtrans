@@ -1,6 +1,7 @@
 package org.xtrans.core
 
 import android.content.Context
+import android.util.Log
 import android.os.Build
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +21,14 @@ class XtransRuntime(context: Context) {
     val events: StateFlow<List<MobileEvent>> = _events.asStateFlow()
     private val listener = object : MobileEventListener {
         override fun onEvent(event: MobileEvent) {
+            when (event) {
+                is MobileEvent.Error -> Log.w(TAG, "engine: ${event.detail}")
+                is MobileEvent.PairingRequired -> Log.i(TAG, "pairing required peer=${event.peerId} sas=${event.sas} name=${event.peerName}")
+                is MobileEvent.ClipboardReceived -> Log.i(TAG, "clipboard received preview=${event.preview}")
+                is MobileEvent.PeerConnected -> Log.i(TAG, "peer connected ${event.name} ${event.deviceId}")
+                is MobileEvent.StateChanged -> Log.i(TAG, "state=${event.state} ${event.detail ?: ""}".trim())
+                else -> Unit
+            }
             _events.value = (_events.value + event).takeLast(100)
         }
     }
@@ -41,11 +50,13 @@ class XtransRuntime(context: Context) {
     @Volatile var sharedOffer: FileOffer? = null
 
     init {
-        gatt.onFrame = { peer, frame -> engine.receiveFrame(peer, frame) }
+        // GATT callbacks arrive on binder threads; the engine only queues the
+        // fragment for its runtime, so no dispatch is needed here.
+        gatt.onPacket = { peer, channel, fragment, mtu -> engine.blePacket(peer, channel.toUByte(), fragment, mtu.toUShort()) }
+        gatt.onDisconnect = { peer -> engine.bleDisconnected(peer) }
         scope.launch {
             nsd.peers.collect { peer ->
-                // The flow resets to null when discovery restarts; only a resolved peer is reported.
-                if (peer != null && _events.value.any { it is MobileEvent.StateChanged && it.state == ConnectionState.RUNNING }) {
+                if (_events.value.any { it is MobileEvent.StateChanged && it.state == ConnectionState.RUNNING }) {
                     engine.discovered(peer)
                 }
             }
@@ -59,19 +70,26 @@ class XtransRuntime(context: Context) {
         }
     }
 
-    fun start() = engine.start()
-    fun stop() = engine.stop()
-    fun setClipboardEnabled(value: Boolean) = engine.setClipboardEnabled(value)
-    fun setAutoReceive(value: Boolean) = engine.setAutoReceive(value)
-    fun confirmPairing(peerId: String, accepted: Boolean) = engine.confirmPairing(peerId, accepted)
-    fun sendFile(peerId: String, offer: FileOffer) = engine.sendFile(peerId, offer)
-    fun acceptFile(transferId: ULong, accepted: Boolean) = engine.acceptFile(transferId, accepted)
+    // Every engine call leaves the main thread: the native engine may block
+    // on storage or a socket, and a slow call is an input-dispatch ANR.
+    private fun launch(block: suspend () -> Unit) = scope.launch { runCatching { block() } }
+    fun start() = launch { engine.start() }
+    fun stop() = launch { engine.stop() }
+    fun setClipboardEnabled(value: Boolean) = launch { engine.setClipboardEnabled(value) }
+    fun setAutoReceive(value: Boolean) = launch { engine.setAutoReceive(value) }
+    fun confirmPairing(peerId: String, accepted: Boolean) = launch { engine.confirmPairing(peerId, accepted) }
+    fun sendFile(peerId: String, offer: FileOffer) = launch { engine.sendFile(peerId, offer) }
+    fun acceptFile(transferId: ULong, accepted: Boolean) = launch { engine.acceptFile(transferId, accepted) }
     fun close() {
-        runCatching { stop() }
+        runCatching { engine.stop() }
         scope.cancel()
         nsd.close()
         gatt.close()
         p2p.close()
         engine.close()
+    }
+
+    private companion object {
+        const val TAG = "XtransRuntime"
     }
 }

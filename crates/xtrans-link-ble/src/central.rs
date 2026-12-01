@@ -156,7 +156,8 @@ impl PacketIo for GattIo {
     async fn write(&mut self, channel: Channel, packet: &[u8]) -> Result<()> {
         let (characteristic, write_type) = match channel {
             Channel::Ctrl => (&self.ctrl, WriteType::WithResponse),
-            Channel::Data | Channel::Credit => (&self.data, WriteType::WithoutResponse),
+            Channel::Data => (&self.data, WriteType::WithoutResponse),
+            Channel::Credit => (&self.credit, WriteType::WithoutResponse),
         };
         self.peripheral
             .write(characteristic, packet, write_type)

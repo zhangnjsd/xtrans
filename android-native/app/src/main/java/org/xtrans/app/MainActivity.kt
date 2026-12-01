@@ -57,6 +57,7 @@ fun XtransScreen(runtime: XtransRuntime, startSync: () -> Unit, batterySettings:
     var permissionsGranted by remember { mutableStateOf(PermissionSupport.hasRequiredPermissions(context)) }
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permissionsGranted = PermissionSupport.hasRequiredPermissions(context) }
     var clipboardEnabled by remember { mutableStateOf(false) }
+    var autoReceive by remember { mutableStateOf(true) }
     // The peer chosen for the next picked file; null keeps the offer until a target is chosen.
     var selectedPeer by remember { mutableStateOf<String?>(null) }
     var acceptedOffers by remember { mutableStateOf(setOf<ULong>()) }
@@ -99,6 +100,10 @@ fun XtransScreen(runtime: XtransRuntime, startSync: () -> Unit, batterySettings:
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Clipboard sync", Modifier.weight(1f))
                     Switch(checked = clipboardEnabled, onCheckedChange = { clipboardEnabled = it; runtime.setClipboardEnabled(it) })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Accept incoming files", Modifier.weight(1f))
+                    Switch(checked = autoReceive, onCheckedChange = { autoReceive = it; runtime.setAutoReceive(it) })
                 }
                 Button(onClick = { directory.launch(null) }) { Text("Choose receive folder") }
             }

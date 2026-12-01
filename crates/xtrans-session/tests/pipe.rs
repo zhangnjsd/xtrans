@@ -246,3 +246,53 @@ async fn identity_rejects_a_forged_signature() {
         xtrans_session::SessionError::InvalidWire(_)
     ));
 }
+
+#[tokio::test]
+async fn announce_precedes_the_ble_handshake() {
+    let identity_a = Identity::generate();
+    let identity_b = Identity::generate();
+    let (mut stream_a, mut stream_b) = ends();
+    let id_a = identity_a.device_id();
+    let x_a = identity_a.x25519_public().to_bytes();
+    let x_b = identity_b.x25519_public().to_bytes();
+    let (announced, written) = tokio::join!(
+        SessionCore::read_announce(stream_b.as_mut()),
+        SessionCore::announce(stream_a.as_mut(), id_a),
+    );
+    written.unwrap();
+    assert_eq!(announced.unwrap(), id_a);
+
+    // The responder picks the pattern from the announced id: a trusted peer
+    // answers with KK.
+    let (a, b) = tokio::join!(
+        SessionCore::reconnect_initiator(
+            stream_a,
+            &identity_a,
+            transport::BLE,
+            identity_b.device_id(),
+            &x_b,
+        ),
+        SessionCore::reconnect_responder(stream_b, &identity_b, transport::BLE, id_a, &x_a),
+    );
+    let (mut a, mut b) = (a.unwrap(), b.unwrap());
+    let (profile_a, profile_b) = (profile("desktop"), profile("phone"));
+    let (hello_a, hello_b) = tokio::join!(
+        a.exchange_hello(&identity_a, &profile_a),
+        b.exchange_hello(&identity_b, &profile_b)
+    );
+    hello_a.unwrap();
+    hello_b.unwrap();
+    assert_eq!(b.peer_hello().name, "desktop");
+}
+
+#[tokio::test]
+async fn announce_rejects_a_foreign_frame() {
+    let (mut stream_a, mut stream_b) = ends();
+    let ping =
+        xtrans_proto::frame::Frame::new(Ping::TYPE, msg::encode(&Ping { req: 1, ts: 0 }).unwrap());
+    stream_a.write(&ping.encode().unwrap()).await.unwrap();
+    assert!(matches!(
+        SessionCore::read_announce(stream_b.as_mut()).await,
+        Err(xtrans_session::SessionError::UnexpectedMessage(Ping::TYPE))
+    ));
+}

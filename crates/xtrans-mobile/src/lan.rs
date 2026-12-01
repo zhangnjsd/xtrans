@@ -15,7 +15,7 @@ use std::{
 use tokio::sync::mpsc;
 use xtrans_core::identity::Identity;
 use xtrans_lan::{
-    HelloProfile, Incoming, LanService, MemoryTrustStore, PairingRequest, Session, TrustStore,
+    HelloProfile, Incoming, LanService, PairingRequest, Session, SqliteTrustStore, TrustStore,
     TrustedPeer,
 };
 use xtrans_proto::frame::Frame;
@@ -44,8 +44,8 @@ enum Peer {
 pub(crate) struct Lan {
     identity: Arc<Identity>,
     profile: HelloProfile,
-    service: Option<Arc<LanService<Arc<MemoryTrustStore>>>>,
-    trust: Arc<MemoryTrustStore>,
+    service: Option<Arc<LanService<Arc<SqliteTrustStore>>>>,
+    trust: Arc<SqliteTrustStore>,
     peers: HashMap<[u8; 8], Peer>,
     events: mpsc::Sender<LanEvent>,
     pending_pairing: Option<SocketAddr>,
@@ -56,6 +56,7 @@ impl Lan {
         identity: Arc<Identity>,
         device_name: String,
         platform: xtrans_proto::msg::Platform,
+        trust_path: &std::path::Path,
         events: mpsc::Sender<LanEvent>,
     ) -> Result<Self, MobileError> {
         let profile = HelloProfile {
@@ -66,7 +67,8 @@ impl Lan {
                 | xtrans_proto::consts::Caps::CLIP_TEXT
                 | xtrans_proto::consts::Caps::CLIP_IMAGE,
         };
-        let trust = MemoryTrustStore::shared();
+        // Trust must survive app restarts, otherwise every launch would pair anew.
+        let trust = Arc::new(SqliteTrustStore::open(trust_path).map_err(lan_error)?);
         let service = LanService::new(identity.clone(), trust.clone()).map_err(lan_error)?;
         Ok(Self {
             identity,
@@ -166,10 +168,6 @@ impl Lan {
     /// Completes the pairing after the user confirmed the SAS on this device.
     pub(crate) async fn confirm(&mut self, peer_id: [u8; 8], accepted: bool) {
         let Some(Peer::Pairing(mut session, request)) = self.peers.remove(&peer_id) else {
-            let _ = self
-                .events
-                .send(LanEvent::Failure("no pending pairing for this peer".into()))
-                .await;
             return;
         };
         if !accepted {
@@ -286,7 +284,22 @@ impl Lan {
         self.trust.get(&peer_id).ok().flatten()
     }
 
-    pub(crate) fn send(&self, peer_id: &str, frame: &Frame, _encoded: &[u8]) -> bool {
+    /// The trust store, shared with the BLE transport so a LAN pairing counts
+    /// over BLE too.
+    pub(crate) fn trust(&self) -> &Arc<SqliteTrustStore> {
+        &self.trust
+    }
+
+    /// The event stream shared with the BLE transport.
+    pub(crate) fn events(&self) -> mpsc::Sender<LanEvent> {
+        self.events.clone()
+    }
+
+    pub(crate) fn profile(&self) -> &HelloProfile {
+        &self.profile
+    }
+
+    pub(crate) fn send(&self, peer_id: &str, frame: &Frame) -> bool {
         let Some(id) = hex16(peer_id) else {
             return false;
         };

@@ -15,6 +15,29 @@ pub const CHUNK_SIZE: u32 = 16_384;
 pub const WINDOW_SIZE: usize = 4;
 const MAX_INLINE_CHUNKS: u32 = 4096;
 
+/// A seekable source for an outbound file. `File` implements it; platforms whose
+/// files live behind a system picker (Android content URIs) implement it through
+/// their own read callback.
+pub trait ChunkSource: Send + Sync {
+    fn len(&self) -> u64;
+    fn read_at(&self, offset: u64, data: &mut [u8]) -> Result<(), EngineError>;
+}
+
+impl ChunkSource for File {
+    fn len(&self) -> u64 {
+        std::fs::File::metadata(self)
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+    }
+
+    fn read_at(&self, offset: u64, data: &mut [u8]) -> Result<(), EngineError> {
+        let mut file = self;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(data)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferPlan {
     pub size: u64,
@@ -41,26 +64,29 @@ impl TransferPlan {
     }
 
     pub fn from_file(file: &mut File) -> Result<Self, EngineError> {
-        file.seek(SeekFrom::Start(0))?;
+        Self::from_source(&mut *file)
+    }
+
+    /// Hashes every chunk of `source` in CHUNK_SIZE steps.
+    pub fn from_source(source: &dyn ChunkSource) -> Result<Self, EngineError> {
+        let size = source.len();
+        let count = chunk_count(size)?;
         let mut sha256 = Sha256::new();
         let mut blake3 = Hasher::new();
-        let mut chunk_hashes = Vec::new();
-        let mut size = 0_u64;
+        let mut chunk_hashes = Vec::with_capacity(count as usize);
         let mut buffer = vec![0; CHUNK_SIZE as usize];
-        loop {
-            let read = read_chunk(file, &mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            let chunk = &buffer[..read];
+        for index in 0..count {
+            let expected = chunk_len(size, index)?;
+            let chunk = &mut buffer[..expected];
+            source.read_at(u64::from(index) * u64::from(CHUNK_SIZE), chunk)?;
+            let chunk: &[u8] = chunk;
             sha256.update(chunk);
             blake3.update(chunk);
             chunk_hashes.push(*blake3::hash(chunk).as_bytes());
-            size += read as u64;
         }
         Ok(Self {
             size,
-            chunk_count: chunk_count(size)?,
+            chunk_count: count,
             sha256: sha256.finalize().into(),
             blake3: blake3.finalize().into(),
             chunk_hashes,
@@ -96,17 +122,27 @@ impl TransferPlan {
     }
 }
 
-#[derive(Debug)]
+/// Reads chunks of an outbound file on demand; the whole file is hashed once
+/// up front so the offer carries its digests.
 pub struct Chunker {
-    file: File,
+    source: Box<dyn ChunkSource>,
     plan: TransferPlan,
+}
+
+impl std::fmt::Debug for Chunker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chunker").field("plan", &self.plan).finish()
+    }
 }
 
 impl Chunker {
     pub fn new(file: File) -> Result<Self, EngineError> {
-        let mut file = file;
-        let plan = TransferPlan::from_file(&mut file)?;
-        Ok(Self { file, plan })
+        Self::with_source(Box::new(file))
+    }
+
+    pub fn with_source(source: Box<dyn ChunkSource>) -> Result<Self, EngineError> {
+        let plan = TransferPlan::from_source(source.as_ref())?;
+        Ok(Self { source, plan })
     }
 
     pub fn plan(&self) -> &TransferPlan {
@@ -114,15 +150,10 @@ impl Chunker {
     }
 
     pub fn chunk(&mut self, index: u32) -> Result<TransferData, EngineError> {
-        self.file
-            .seek(SeekFrom::Start(index as u64 * CHUNK_SIZE as u64))?;
-        let mut data = vec![0; CHUNK_SIZE as usize];
-        let read = read_chunk(&mut self.file, &mut data)?;
-        data.truncate(read);
         let expected = chunk_len(self.plan.size, index)?;
-        if data.len() != expected {
-            return Err(EngineError::InvalidTransfer("source file changed".into()));
-        }
+        let mut data = vec![0; expected];
+        self.source
+            .read_at(u64::from(index) * u64::from(CHUNK_SIZE), &mut data)?;
         if blake3::hash(&data).as_bytes() != &self.plan.chunk_hashes[index as usize] {
             return Err(EngineError::InvalidTransfer("source file changed".into()));
         }
@@ -645,16 +676,4 @@ fn chunk_len(size: u64, index: u32) -> Result<usize, EngineError> {
     }
     let offset = index as u64 * CHUNK_SIZE as u64;
     Ok((size - offset).min(CHUNK_SIZE as u64) as usize)
-}
-
-fn read_chunk(file: &mut File, buffer: &mut [u8]) -> Result<usize, EngineError> {
-    let mut read = 0;
-    while read < buffer.len() {
-        let count = file.read(&mut buffer[read..])?;
-        if count == 0 {
-            break;
-        }
-        read += count;
-    }
-    Ok(read)
 }

@@ -31,6 +31,7 @@ xtrans-link-ble = { path = "../../crates/xtrans-link-ble" }
 xtrans-session = { path = "../../crates/xtrans-session" }
 xtrans-link-relay = { path = "../../crates/xtrans-link-relay" }
 xtrans-routing = { path = "../../crates/xtrans-routing" }
+xtrans-link-p2p = { path = "../../crates/xtrans-link-p2p" }
 xtrans-public = { path = "../../crates/xtrans-public" }
 xtrans-proto = { path = "../../crates/xtrans-proto" }
 quinn = { version = "0.11.9", default-features = false, features = ["rustls-ring", "runtime-tokio"] }

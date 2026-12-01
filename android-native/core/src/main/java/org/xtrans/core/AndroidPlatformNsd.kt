@@ -5,9 +5,9 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.util.Log
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import uniffi.xtrans.MobileException
 import uniffi.xtrans.PeerAddr
 import uniffi.xtrans.PlatformNsd
@@ -21,8 +21,8 @@ class AndroidPlatformNsd(context: Context) : PlatformNsd {
     private var multicast: WifiManager.MulticastLock? = null
     private var registration: NsdManager.RegistrationListener? = null
     private var discovery: NsdManager.DiscoveryListener? = null
-    private val _peers = MutableStateFlow<PeerAddr?>(null)
-    val peers: StateFlow<PeerAddr?> = _peers.asStateFlow()
+    private val _peers = MutableSharedFlow<PeerAddr>(extraBufferCapacity = 8)
+    val peers: SharedFlow<PeerAddr> = _peers.asSharedFlow()
 
     override fun advertise(port: UShort, txt: Map<String, String>) {
         val service = NsdServiceInfo().apply {
@@ -64,7 +64,7 @@ class AndroidPlatformNsd(context: Context) : PlatformNsd {
                         val name = attributes["name"] ?: info.serviceName
                         val caps = attributes["caps"]?.toUIntOrNull() ?: return
                         if (attributes["v"] != "1" || attributes["plat"] == null || attributes["port"] == null) return
-                        _peers.value = PeerAddr(id, name, address, info.port.toUShort(), caps)
+                        _peers.tryEmit(PeerAddr(id, name, address, info.port.toUShort(), caps))
                     }
                 })
             }
