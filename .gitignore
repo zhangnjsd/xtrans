@@ -1,2 +1,6 @@
 /target
 /*/*/target
+# Release signing key; create it with scripts/create-release-key.sh
+android-native/*.keystore
+android-native/*.jks
+android-native/keystore.properties

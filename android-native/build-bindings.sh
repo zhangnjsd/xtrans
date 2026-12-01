@@ -7,9 +7,11 @@ if [[ "$MODE" == release ]]; then PROFILE+=(--release); fi
 cargo "${PROFILE[@]}"
 cargo run --manifest-path "$ROOT/crates/xtrans-mobile/Cargo.toml" --bin uniffi-bindgen -- generate \
   --library "$ROOT/target/$MODE/libxtrans_mobile.so" \
-  --config "$ROOT/crates/xtrans-mobile/uniffi.toml" --language kotlin --out-dir "$ROOT/android-native/core/src/main/java"
+  --config "$ROOT/crates/xtrans-mobile/uniffi.toml" --language kotlin --out-dir "$ROOT/android-native/core/src/main/java" \
+  --no-format
+# ktlint is not a dependency; the generated Kotlin is already in the shape the project keeps.
 # The host build also feeds the JVM encoding test, which loads this file
-# through JNA by absolute path (see core/build.gradle.kts).
+# through JNA by absolute path; core/build.gradle.kts passes the path.
 mkdir -p "$ROOT/android-native/core/build/host-lib"
 cp "$ROOT/target/$MODE/libxtrans_mobile.so" "$ROOT/android-native/core/build/host-lib/"
 if command -v cargo-ndk >/dev/null && [[ -n "${ANDROID_NDK_HOME:-}" ]]; then

@@ -16,6 +16,12 @@ gradle := env("GRADLE", env("HOME", "") / ".gradle" / "wrapper" / "dists" / "gra
 mode := "release"
 # Gradle task name for the mode.
 task := if mode == "debug" { "Debug" } else { "Release" }
+# Release keystore; unset leaves the release package unsigned.
+keystore := env("XTRANS_KEYSTORE", "")
+# Gradle output name: signed packages drop the `-unsigned` suffix.
+gradle_apk := if keystore == "" { "app-" + mode + "-unsigned.apk" } else { "app-" + mode + ".apk" }
+# Output name of the Android package in target/dist.
+apk := "xtrans" + (if keystore == "" { "-unsigned" } else { "" }) + "-" + mode + ".apk"
 
 # Where release artifacts are collected.
 dist := root / "target" / "dist"
@@ -46,9 +52,9 @@ release:
 # Directory the `relay` recipe stores its database in.
 relay_dir := root / "target" / "relay"
 
-# Start a local relay on port 8080. Tokens are required unless `auth=false`.
+# Start a local relay on port 8080. Pass `just relay false` to drop the token check.
 relay auth="true":
-    cargo run -p xtrans-relay --bin xtrans-relay -- --listen 127.0.0.1:8080 --data-dir {{relay_dir}} --auth-required {{auth}}
+    cargo run -p xtrans-relay --bin xtrans-relay -- --listen 127.0.0.1:8080 --data-dir {{relay_dir}} --auth-required={{auth}}
 
 # Print a bearer token for one device and register it with the local relay.
 relay-token device="desktop":
@@ -74,22 +80,21 @@ android-bindings:
 android-apk: android-bindings
     ANDROID_HOME={{sdk_home}} {{gradle}} -p android-native assemble{{task}} -q
 
-# Sign the Android package with the local debug key.
-android-sign:
-    @apk=android-native/app/build/outputs/apk/{{mode}}/app-{{mode}}-unsigned.apk; \
-    aligned=$(mktemp --suffix=.apk); \
-    {{sdk_home}}/build-tools/35.0.0/zipalign -f -p 4 "$apk" "$aligned" && \
-    {{sdk_home}}/build-tools/35.0.0/apksigner sign --ks ~/.android/debug.keystore \
-      --ks-pass pass:android --ks-key-alias androiddebugkey --key-pass pass:android "$aligned" && \
-    mkdir -p {{dist}} && cp "$aligned" {{dist}}/xtrans-{{mode}}.apk && rm "$aligned" && \
-    echo {{dist}}/xtrans-{{mode}}.apk
+# Create a release keystore once; prints the generated password when none is set.
+android-key:
+    bash scripts/create-release-key.sh
 
-# Build and sign the Android package.
-android: android-apk android-sign
+# Copy the package Gradle produced into target/dist; signed when XTRANS_KEYSTORE is set.
+android-collect:
+    @src=android-native/app/build/outputs/apk/{{mode}}/{{gradle_apk}}; \
+    mkdir -p {{dist}} && cp $src {{dist}}/{{apk}} && echo {{dist}}/{{apk}}
 
-# Install the latest signed package on a connected phone.
+# Build the Android package, signed when XTRANS_KEYSTORE is set.
+android: android-apk android-collect
+
+# Install the latest package on a connected phone.
 android-install:
-    adb install -r {{dist}}/xtrans-{{mode}}.apk
+    adb install -r {{dist}}/{{apk}}
 
 # Collect the desktop daemon and the relay under target/dist.
 dist: release

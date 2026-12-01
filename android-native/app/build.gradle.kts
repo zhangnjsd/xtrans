@@ -22,10 +22,27 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
+    // Release signing is configured from the environment so no secret lands in
+    // the repository. Without XTRANS_KEYSTORE the release build stays unsigned.
+    signingConfigs {
+        create("release") {
+            val keystore = System.getenv("XTRANS_KEYSTORE")
+            if (keystore != null) {
+                storeFile = file(keystore)
+                storePassword = System.getenv("XTRANS_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("XTRANS_KEY_ALIAS") ?: "xtrans"
+                keyPassword = System.getenv("XTRANS_KEY_PASSWORD") ?: storePassword
+            }
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            val keystore = System.getenv("XTRANS_KEYSTORE")
+            if (keystore != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
     packaging { jniLibs.useLegacyPackaging = true }

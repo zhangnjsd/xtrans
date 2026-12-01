@@ -19,10 +19,23 @@ Tasks run through [just](https://github.com/casey/just); `just` lists them.
 | `just smoke` | Two-daemon smoke over loopback: pairing, clipboard, files, relay fallback, transport locks |
 | `just smoke-migration` | Interrupted transfer continues on a new session after a sender restart |
 | `just dist` | Release build of `xtransd`, `xtrans-relay`, and `xtrans-relay-token` under `target/dist` |
-| `just android` | UniFFI bindings, native libraries for every ABI, signed package under `target/dist` (`mode=debug` for a debug build) |
+| `just android` | UniFFI bindings, native libraries for every ABI, package under `target/dist`, signed when `XTRANS_KEYSTORE` is set (`mode=debug` for a debug build) |
+| `just android-key` | Create a release keystore; prints the generated password once |
 | `just relay` | Local relay on port 8080; `just relay-token` prints a bearer token for it |
+| `just clean` | Remove `target`, including the collected packages |
 
-The Android tasks need the NDK and SDK. Set `ANDROID_NDK_HOME` and `ANDROID_HOME`, or edit the defaults at the top of the `justfile`. The package is signed with the local debug key.
+The Android tasks need the NDK and SDK. Set `ANDROID_NDK_HOME` and `ANDROID_HOME`, or edit the defaults at the top of the `justfile`.
+
+Release signing reads four environment variables; without `XTRANS_KEYSTORE` the release package stays unsigned and lands in `target/dist` as `xtrans-unsigned-release.apk`.
+
+| Variable | Contents |
+|---------|----------|
+| `XTRANS_KEYSTORE` | Path to the keystore; create one with `just android-key` |
+| `XTRANS_KEYSTORE_PASSWORD` | Keystore password |
+| `XTRANS_KEY_ALIAS` | Key alias, `xtrans` by default |
+| `XTRANS_KEY_PASSWORD` | Key password; defaults to the keystore password |
+
+`just android-key` generates a 4096-bit RSA key valid for 100 years and prints the password once. The script refuses to overwrite an existing keystore. Keep the keystore and the password outside the repository; `.gitignore` excludes `android-native/*.keystore` and `*.jks`.
 
 ## Documents
 
