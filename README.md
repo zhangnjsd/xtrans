@@ -9,6 +9,21 @@ Like Windows Phone but never considered cloning screen.
 
 ## Supply
 
+## Build
+
+Tasks run through [just](https://github.com/casey/just); `just` lists them.
+
+| Task | Contents |
+|------|----------|
+| `just check` | Format, reject every clippy warning, run the test suite |
+| `just smoke` | Two-daemon smoke over loopback: pairing, clipboard, files, relay fallback, transport locks |
+| `just smoke-migration` | Interrupted transfer continues on a new session after a sender restart |
+| `just dist` | Release build of `xtransd`, `xtrans-relay`, and `xtrans-relay-token` under `target/dist` |
+| `just android` | UniFFI bindings, native libraries for every ABI, signed package under `target/dist` (`mode=debug` for a debug build) |
+| `just relay` | Local relay on port 8080; `just relay-token` prints a bearer token for it |
+
+The Android tasks need the NDK and SDK. Set `ANDROID_NDK_HOME` and `ANDROID_HOME`, or edit the defaults at the top of the `justfile`. The package is signed with the local debug key.
+
 ## Documents
 
 | Document | Contents | Status |

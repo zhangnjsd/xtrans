@@ -9,6 +9,14 @@ license = "AGPL-3.0"
 name = "xtrans_relay"
 path = "src/lib.rs"
 
+[[bin]]
+name = "xtrans-relay"
+path = "src/main.rs"
+
+[[bin]]
+name = "xtrans-relay-token"
+path = "src/bin/token.rs"
+
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"] }
 base32 = "0.5"

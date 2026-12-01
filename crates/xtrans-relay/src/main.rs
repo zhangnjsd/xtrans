@@ -3,7 +3,11 @@ use std::{net::SocketAddr, path::PathBuf};
 use xtrans_relay::{AppState, Config, router};
 
 #[derive(Debug, Parser)]
-#[command(name = "xtrans-relay", about = "xtrans encrypted relay server")]
+#[command(
+    name = "xtrans-relay",
+    version,
+    about = "xtrans encrypted relay server"
+)]
 struct Args {
     #[arg(long, default_value = "0.0.0.0:8080")]
     listen: SocketAddr,
