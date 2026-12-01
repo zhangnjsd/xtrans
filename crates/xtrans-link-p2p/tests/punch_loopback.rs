@@ -6,10 +6,7 @@ use std::net::SocketAddr;
 
 use xtrans_core::identity::Identity;
 use xtrans_link_p2p::{Candidate, CandidateKind, Peer, PunchSocket, connect};
-use xtrans_proto::{
-    consts::Caps,
-    msg::{Message as _, Ping, Platform},
-};
+use xtrans_proto::{consts::Caps, msg::Platform};
 use xtrans_public::nat::CandidateMessage;
 use xtrans_session::HelloProfile;
 
@@ -82,14 +79,15 @@ async fn session_runs_over_a_punched_path() {
     assert_eq!(session_a.peer_hello().name, "b");
     assert_eq!(session_b.peer_hello().name, "a");
 
-    let ping = xtrans_proto::msg::encode(&Ping { req: 9, ts: 0 }).unwrap();
-    let (sent, pong) = tokio::join!(
-        session_a.send_message(Ping::TYPE, &ping),
-        session_b.respond_to_control(),
-    );
-    sent.unwrap();
-    // respond_to_control answers the ping itself and hands the ping back.
-    assert_eq!(pong.unwrap().message_type, Ping::TYPE);
+    // Keepalive traffic is answered in the background and never surfaced;
+    // the round trip proves both directions of the punched path.
+    let responder =
+        tokio::spawn(async move { while session_b.respond_to_control().await.is_ok() {} });
+    let rtt = tokio::time::timeout(std::time::Duration::from_secs(5), session_a.ping())
+        .await
+        .expect("pong over the punched path")
+        .unwrap();
+    assert!(rtt < 5_000);
     session_a.close();
-    session_b.close();
+    responder.abort();
 }

@@ -55,6 +55,8 @@ pub(crate) fn open_peer(
 /// A relay data stream as a frame sink and source.
 struct RelayFrames(RelayData);
 
+impl crate::net::DataStream for RelayFrames {}
+
 impl FrameIo for RelayFrames {
     fn send<'a>(&'a mut self, frame: &'a Frame) -> IoFuture<'a, ()> {
         Box::pin(async move { self.0.send(frame).await.map_err(relay_engine_error) })
@@ -104,7 +106,7 @@ impl PeerSession for RelayPeer {
 
     fn open_data(&mut self, incoming: bool) -> DataIoFuture<'_> {
         let data = RelayFrames(self.session.open_data(incoming));
-        Box::pin(async move { Ok(Box::new(data) as Box<dyn FrameIo>) })
+        Box::pin(async move { Ok(Box::new(data) as Box<dyn crate::net::DataStream>) })
     }
 
     fn close(self: Box<Self>) {}

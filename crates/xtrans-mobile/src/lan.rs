@@ -19,6 +19,7 @@ use xtrans_lan::{
     TrustedPeer,
 };
 use xtrans_proto::frame::Frame;
+use xtrans_proto::msg::Message as _;
 
 use crate::MobileError;
 
@@ -245,21 +246,59 @@ impl Lan {
         }
     }
 
-    fn attach(&mut self, peer_id: [u8; 8], mut session: Session) {
+    fn attach(&mut self, peer_id: [u8; 8], session: Session) {
         let (tx, mut rx) = mpsc::channel::<Frame>(32);
         let events = self.events.clone();
         let peer = hex_of(peer_id);
         self.peers.insert(peer_id, Peer::Connected(tx));
+        // File chunks ride a unidirectional stream (PROTOCOL 7.3); control
+        // frames stay on the control stream. The connection and the core are
+        // split so accepting a stream and reading control frames do not
+        // borrow the same value.
+        let (connection, mut core) = session.into_parts();
+        let mut data: Option<xtrans_lan::DataIo> = None;
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     frame = rx.recv() => {
                         let Some(frame) = frame else { break };
-                        if session.send_message(frame.message_type, &frame.body).await.is_err() {
+                        let sent = if frame.message_type == xtrans_proto::msg::TransferData::TYPE {
+                            if data.is_none() {
+                                data = connection
+                                    .open_uni()
+                                    .await
+                                    .ok()
+                                    .map(xtrans_lan::DataIo::sender);
+                            }
+                            let writer = data.as_mut();
+                            match writer {
+                                Some(writer) => xtrans_engine::io::FrameIo::send(writer, &frame).await.is_ok(),
+                                None => false,
+                            }
+                        } else {
+                            core.send_message(frame.message_type, &frame.body).await.is_ok()
+                        };
+                        if !sent {
                             break;
                         }
                     }
-                    inbound = session.respond_to_control() => {
+                    stream = connection.accept_uni() => {
+                        let Ok(stream) = stream else { break };
+                        let events = events.clone();
+                        let peer = peer.clone();
+                        tokio::spawn(async move {
+                            let mut reader = xtrans_lan::DataIo::receiver(stream);
+                            while let Ok(frame) =
+                                xtrans_engine::io::FrameIo::receive(&mut reader).await
+                            {
+                                let Ok(bytes) = frame.encode() else { break };
+                                if events.send(LanEvent::Frame(peer.clone(), bytes)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    inbound = core.respond_to_control() => {
                         match inbound {
                             Ok(frame) => {
                                 let Ok(bytes) = frame.encode() else { break };

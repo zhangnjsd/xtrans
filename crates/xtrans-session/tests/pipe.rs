@@ -8,7 +8,7 @@ use xtrans_core::identity::Identity;
 use xtrans_proto::msg::Platform;
 use xtrans_proto::{
     consts::{Caps, transport},
-    msg::{self, Message as _, Ping},
+    msg::{self, Message as _, Ping, Pong},
 };
 use xtrans_session::{ByteStream, HelloProfile, IoByteStream, SessionCore};
 
@@ -84,19 +84,17 @@ async fn frames_and_keepalive_run_over_a_pipe() {
     let (mut a, mut b, _, _) = paired().await;
     let ping = Ping { req: 7, ts: 1 };
     let encoded = msg::encode(&ping).unwrap();
-    let (sent, received) =
-        tokio::join!(a.send_message(Ping::TYPE, &encoded), b.respond_to_control(),);
-    sent.unwrap();
-    let frame = received.unwrap();
-    assert_eq!(frame.message_type, Ping::TYPE);
-    let decoded: Ping = msg::decode(&frame.body).unwrap();
-    assert_eq!(decoded.req, 7);
+    // The responder answers keepalive traffic on its own and only surfaces
+    // frames that need attention; it runs in the background until `a` is done.
+    let responder = tokio::spawn(async move { while b.respond_to_control().await.is_ok() {} });
+    a.send_message(Ping::TYPE, &encoded).await.unwrap();
+    let frame = a.recv_frame().await.unwrap();
+    assert_eq!(frame.message_type, Pong::TYPE);
 
-    // The responder answers PING automatically; the initiator measures the round trip.
-    let (rtt, replied) = tokio::join!(a.ping(), b.respond_to_control());
-    let rtt = rtt.unwrap();
-    replied.unwrap();
+    // The initiator measures the round trip of that answer.
+    let rtt = a.ping().await.unwrap();
     assert!(rtt < 5_000);
+    responder.abort();
 }
 
 #[tokio::test]

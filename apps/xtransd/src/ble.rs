@@ -313,7 +313,7 @@ impl PeerSession for BleSession {
     }
 
     fn open_data(&mut self, _incoming: bool) -> net::DataIoFuture<'_> {
-        let io: Box<dyn FrameIo> = Box::new(BleData {
+        let io: Box<dyn net::DataStream> = Box::new(BleData {
             core: self.core.clone(),
             deferred: self.deferred.clone(),
         });
@@ -331,6 +331,8 @@ struct BleData {
     core: Arc<tokio::sync::Mutex<SessionCore>>,
     deferred: Arc<std::sync::Mutex<Vec<Frame>>>,
 }
+
+impl net::DataStream for BleData {}
 
 impl FrameIo for BleData {
     fn send<'a>(&'a mut self, frame: &'a Frame) -> IoFuture<'a, ()> {

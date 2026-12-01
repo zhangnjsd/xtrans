@@ -914,26 +914,28 @@ fn done_name_of(live: &Live, tid: u64) -> String {
         .unwrap_or_default()
 }
 
-/// Re-offers every outbound transfer to `peer` that was interrupted before completion.
+/// Re-offers the newest outbound transfer to `peer` that was interrupted before
+/// completion. One peer task sends one file at a time, so only one is resumed;
+/// the rest follow when that one finishes or the peer reconnects again.
 fn resume_outbound(net_tx: &tokio::sync::mpsc::Sender<net::Command>, store: &Store, peer: [u8; 8]) {
-    let pending = store.unfinished_outbound().unwrap_or_default();
-    for record in pending {
-        if record.peer != peer || !Path::new(&record.source).exists() {
-            continue;
-        }
-        tracing::info!(
-            tid = record.tid,
-            peer = %hex(&record.peer),
-            "resuming interrupted outbound transfer"
-        );
-        let _ = net_tx.try_send(net::Command::Peer(
-            peer,
-            net::Outbox::Resume {
-                tid: record.tid as u64,
-                path: PathBuf::from(&record.source),
-            },
-        ));
-    }
+    let mut pending = store.unfinished_outbound().unwrap_or_default();
+    pending.retain(|record| record.peer == peer && Path::new(&record.source).exists());
+    pending.sort_by_key(|record| std::cmp::Reverse(record.updated_at));
+    let Some(record) = pending.into_iter().next() else {
+        return;
+    };
+    tracing::info!(
+        tid = record.tid,
+        peer = %hex(&record.peer),
+        "resuming interrupted outbound transfer"
+    );
+    let _ = net_tx.try_send(net::Command::Peer(
+        peer,
+        net::Outbox::Resume {
+            tid: record.tid as u64,
+            path: PathBuf::from(&record.source),
+        },
+    ));
 }
 
 fn hex(bytes: &[u8]) -> String {

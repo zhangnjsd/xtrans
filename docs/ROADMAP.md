@@ -9,7 +9,7 @@
 
 Assessed on 2026-11-29; progress updated on 2026-11-30.
 
-Status (2026-11-30): M0, M1, M2, M4, and the routing and diagnostics parts of M5 are implemented and verified on this host (`scripts/smoke_daemon.py` covers pairing, clipboard, files, decline, resume, relay fallback, transport locks, rendezvous pairing, and routing decisions; `crates/xtrans-link-p2p/tests/punch_loopback.rs` covers the P2P probes and session on loopback). NAT traversal through a real NAT and the `nftables` acceptance setup are not verified here. M3 is implemented and its pairing was verified against a physical phone; data transfer over BLE is not yet verified on the device. M5 lacks migration and the Windows branch. M6 has a working client whose LAN and BLE pairing were verified against the daemon; clipboard and file exchange with the phone are still open.
+Status (2026-12-01): M0, M1, M2, M4, and the routing and diagnostics parts of M5 are implemented and verified on this host (`scripts/smoke_daemon.py` covers pairing, clipboard, files, decline, resume, relay fallback, transport locks, rendezvous pairing, and routing decisions; `crates/xtrans-link-p2p/tests/punch_loopback.rs` covers the P2P probes and session on loopback). NAT traversal through a real NAT and the `nftables` acceptance setup are not verified here. M3 is implemented; pairing, clipboard, and file transfer were verified against a physical phone over BLE. M5 lacks migration and the Windows branch. M6 has a working client: pairing, clipboard, and file transfer were verified against the daemon over LAN and BLE (text only; images and direct connections are open).
 
 | Location | Contents | Action |
 |----------|----------|--------|
@@ -157,7 +157,8 @@ Acceptance: Files can be selected and sent from the tray menu, progress appears 
 - [x] Session reuse: Run the same `Noise` and frame layers over BLE with `transport_tag = 0x01`. The session core lives in `xtrans-session` and is shared by the QUIC and BLE links; `xtrans-link-ble` tests run an `XX` handshake, `HELLO`, and `PING/PONG` over a paired mock link at MTU 23.
 - [x] Capacity policy: Text ≤ 32 KiB, images ≤ 64 KiB, and files ≤ 256 KiB. `xtransd` checks the limits before sending over BLE and logs `TooLarge`; switching transports is handled by routing (M5). WebP degradation is not implemented; oversized images are skipped.
 - [x] Verification without a physical device: `xtrans-link-ble` unit tests cover fragmentation, credit flow control, and a full session over a paired mock link.
-- [x] Physical verification (2026-11-30, OnePlus PHZ110 / Android 16): the desktop scanned, the `XX` handshake ran over GATT with matching SAS on both screens, and after confirmation the `HELLO` exchange completed, so the daemon listed the phone as online over `ble`. Clipboard and file transfer over the physical link, the three size cases, and throughput are still open.
+- [x] Physical verification (2026-12-01, OnePlus PHZ110 / Android 16, BlueZ desktop): the desktop scanned, the `XX` handshake ran over GATT with matching SAS on both screens, and after confirmation the daemon listed the phone as online over `ble`. Clipboard text, a 5000-byte file, and a 70000-byte file went desktop to phone, and a 32001-byte file went phone to desktop with matching SHA-256; each file completed with the `TRANSFER_END` echo. The session stays up through keepalive pings. Images, the throughput measurement, and the Wi-Fi off acceptance run are still open.
+- Known limits: the phone answers the desktop's LAN dial intermittently (`QUIC connection error: timed out`), so LAN sessions between the two come and go while BLE is stable; a phone in Doze drops the link until the app is in the foreground again.
 
 Acceptance: With Wi-Fi disabled, copying text on the phone updates the desktop clipboard; copying a 64 KiB image on the desktop makes it available on the phone.
 
@@ -197,7 +198,9 @@ Acceptance: Automatically switch from BLE to LAN within 10 seconds after Wi-Fi i
 - [x] Foreground service, notification channels, and permission request flow per DESIGN §11.3.
 - [x] Encoding symmetry test: Encode in Rust and round-trip decode on the JVM in Kotlin. `android-native/core/src/test/java/org/xtrans/core/EncodingSymmetryTest.kt` runs against the host build of `libxtrans_mobile.so` (`gradle :core:testReleaseUnitTest`); it covers the `CLIP_PUSH` round trip, BLE fragment headers at MTU 23, and the rejection of a tampered frame.
 
-Acceptance: A physical phone and desktop exchange text, images, and files over BLE, LAN, and direct connections.
+- [x] Verification against the daemon (2026-12-01): pairing over LAN and BLE, clipboard text desktop to phone over BLE, files in both directions over BLE and LAN (16 KiB chunks, SHA-256 and chunk hashes verified, `TRANSFER_END` echoed). Images, phone to desktop clipboard, and direct connections are open.
+
+Acceptance: A physical phone and desktop exchange text, images, and files over BLE, LAN, and direct connections. Text and files are done; images and direct connections are not.
 
 ---
 

@@ -599,8 +599,12 @@ impl SessionCore {
     }
 
     pub async fn respond_to_control(&mut self) -> Result<Frame> {
-        let frame = self.recv_frame().await?;
-        if frame.message_type == Ping::TYPE {
+        loop {
+            let frame = self.recv_frame().await?;
+            // Keepalive traffic is answered here and never reaches the caller.
+            if frame.message_type != Ping::TYPE {
+                return Ok(frame);
+            }
             let ping: Ping = msg::decode(&frame.body)?;
             self.send_message(
                 Pong::TYPE,
@@ -611,7 +615,6 @@ impl SessionCore {
             )
             .await?;
         }
-        Ok(frame)
     }
 
     async fn send_noise(&mut self, plaintext: &[u8]) -> Result<()> {

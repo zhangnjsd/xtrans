@@ -72,7 +72,12 @@ class XtransRuntime(context: Context) {
 
     // Every engine call leaves the main thread: the native engine may block
     // on storage or a socket, and a slow call is an input-dispatch ANR.
-    private fun launch(block: suspend () -> Unit) = scope.launch { runCatching { block() } }
+    private fun launch(block: suspend () -> Unit) = scope.launch {
+        runCatching { block() }.onFailure { error ->
+            // The UI polls events; a swallowed exception here would be invisible.
+            Log.w(TAG, "call failed: ${error.message}")
+        }
+    }
     fun start() = launch { engine.start() }
     fun stop() = launch { engine.stop() }
     fun setClipboardEnabled(value: Boolean) = launch { engine.setClipboardEnabled(value) }

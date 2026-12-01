@@ -174,7 +174,7 @@ impl Ble {
     }
 
     /// Responder side: the desktop announced itself and opens the handshake.
-    async fn run_peer(self: Arc<Self>, _peer: String, mut link: BleLink<BleIo>) {
+    async fn run_peer(self: Arc<Self>, link_addr: String, mut link: BleLink<BleIo>) {
         // The initiator announces itself so we can pick `KK` for a trusted
         // desktop and `XX` for anything else.
         let initiator = match SessionCore::read_announce(&mut link).await {
@@ -184,6 +184,10 @@ impl Ble {
                     .events
                     .send(LanEvent::Failure(format!("BLE announce missing: {error}")))
                     .await;
+                self.links
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&link_addr);
                 return;
             }
         };
@@ -207,7 +211,7 @@ impl Ble {
                             .await;
                         return;
                     }
-                    self.attach(peer, core);
+                    self.attach(peer, link_addr.clone(), core);
                 }
                 Err(error) => {
                     let _ = self
@@ -341,10 +345,10 @@ impl Ble {
                 .await;
             return;
         }
-        self.attach(trusted, core);
+        self.attach(trusted, link_addr, core);
     }
 
-    fn attach(&self, peer: TrustedPeer, mut core: SessionCore) {
+    fn attach(self: &Arc<Self>, peer: TrustedPeer, link: String, mut core: SessionCore) {
         let (tx, mut rx) = mpsc::channel::<Frame>(32);
         let events = self.events.clone();
         let peer_id = peer.device_id;
@@ -353,6 +357,7 @@ impl Ble {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(peer_id, tx);
+        let this = self.clone();
         self.runtime.spawn(async move {
             let _ = events.send(LanEvent::Connected(peer)).await;
             loop {
@@ -375,7 +380,21 @@ impl Ble {
                 }
             }
             let _ = events.send(LanEvent::Offline(peer_id)).await;
+            this.end_session(&peer_id, &link);
         });
+    }
+
+    /// Drops the session and link bookkeeping for `peer` so a fresh connection
+    /// starts from a clean link instead of the dead one.
+    fn end_session(&self, peer_id: &[u8; 8], link: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(peer_id);
+        self.links
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(link);
     }
 }
 

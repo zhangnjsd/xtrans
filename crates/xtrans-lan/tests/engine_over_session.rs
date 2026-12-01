@@ -111,7 +111,7 @@ async fn file_flows_over_a_paired_session() {
     std::fs::write(directory.path().join("source.bin"), &bytes).unwrap();
 
     let file = std::fs::File::open(directory.path().join("source.bin")).unwrap();
-    let plan = TransferPlan::from_file(&mut file.try_clone().unwrap()).unwrap();
+    let plan = TransferPlan::from_file(&file.try_clone().unwrap()).unwrap();
     let offer = plan.offer(42, "payload.bin".into(), 1, None, 1).unwrap();
 
     // A sends the offer and waits for the accept; B receives, opens the receiver, replies.
@@ -206,7 +206,7 @@ async fn transfer_end_arrives_after_an_interleaved_clip_push() {
     let bytes = vec![9u8; (CHUNK_SIZE / 2) as usize];
     std::fs::write(directory.path().join("source.bin"), &bytes).unwrap();
     let file = std::fs::File::open(directory.path().join("source.bin")).unwrap();
-    let plan = TransferPlan::from_file(&mut file.try_clone().unwrap()).unwrap();
+    let plan = TransferPlan::from_file(&file.try_clone().unwrap()).unwrap();
     let offer = plan.offer(7, "interleaved.bin".into(), 1, None, 1).unwrap();
 
     let (sent, receiver) = tokio::join!(

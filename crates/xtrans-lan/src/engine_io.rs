@@ -70,6 +70,15 @@ impl DataIo {
             writer: None,
         }
     }
+
+    /// Ends the write side so the reader sees end of stream instead of waiting
+    /// for a frame that never comes.
+    pub fn finish(&mut self) -> Result<()> {
+        match self.writer.as_mut() {
+            Some(writer) => writer.finish().map_err(|_| crate::Error::Closed),
+            None => Ok(()),
+        }
+    }
 }
 
 impl FrameIo for DataIo {
@@ -89,7 +98,11 @@ impl FrameIo for DataIo {
                 .reader
                 .as_mut()
                 .ok_or_else(|| EngineError::Peer("data stream is not readable".into()))?;
-            read_chunk(reader).await.map_err(engine_error)
+            match read_chunk(reader).await {
+                Ok(frame) => Ok(frame),
+                Err(crate::Error::Closed) => Err(EngineError::EndOfStream),
+                Err(error) => Err(engine_error(error)),
+            }
         })
     }
 }

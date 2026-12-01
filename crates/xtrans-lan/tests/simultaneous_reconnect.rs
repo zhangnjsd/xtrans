@@ -102,25 +102,20 @@ async fn simultaneous_reconnects_from_both_sides_succeed() {
     let mut b1 = dial_b;
     assert_eq!(a1.peer_id(), id_b);
     assert_eq!(b1.peer_id(), id_a);
-    let (ping, pong) = timeout(TIMEOUT, async {
-        tokio::join!(a1.ping(), b1.respond_to_control())
-    })
-    .await
-    .unwrap();
-    assert!(ping.is_ok(), "ping on the link B dialed: {ping:?}");
-    assert!(pong.is_ok(), "pong on the link B dialed: {pong:?}");
+    // Keepalive traffic is answered in the background and never surfaced.
+    let responder_b1 = tokio::spawn(async move { while b1.respond_to_control().await.is_ok() {} });
+    let ping = timeout(TIMEOUT, a1.ping()).await;
+    assert!(ping.unwrap().is_ok(), "ping on the link B dialed");
+    responder_b1.abort();
 
     let mut a2 = dial_a;
     let mut b2 = accept_b;
     assert_eq!(a2.peer_id(), id_b);
     assert_eq!(b2.peer_id(), id_a);
-    let (ping, pong) = timeout(TIMEOUT, async {
-        tokio::join!(b2.ping(), a2.respond_to_control())
-    })
-    .await
-    .unwrap();
-    assert!(ping.is_ok(), "ping on the link A dialed: {ping:?}");
-    assert!(pong.is_ok(), "pong on the link A dialed: {pong:?}");
+    let responder_a2 = tokio::spawn(async move { while a2.respond_to_control().await.is_ok() {} });
+    let ping = timeout(TIMEOUT, b2.ping()).await;
+    assert!(ping.unwrap().is_ok(), "ping on the link A dialed");
+    responder_a2.abort();
 }
 
 #[tokio::test]

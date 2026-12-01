@@ -26,6 +26,7 @@ class AndroidPlatformGattServer(private val context: Context) : PlatformGattServ
 
     private val callback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            Log.d(TAG, "connection ${device.address} status=$status state=$newState")
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 devices[device.address] = device
                 mtus[device.address] = 23

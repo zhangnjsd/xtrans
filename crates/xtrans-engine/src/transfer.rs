@@ -19,12 +19,12 @@ const MAX_INLINE_CHUNKS: u32 = 4096;
 /// files live behind a system picker (Android content URIs) implement it through
 /// their own read callback.
 pub trait ChunkSource: Send + Sync {
-    fn len(&self) -> u64;
+    fn size(&self) -> u64;
     fn read_at(&self, offset: u64, data: &mut [u8]) -> Result<(), EngineError>;
 }
 
 impl ChunkSource for File {
-    fn len(&self) -> u64 {
+    fn size(&self) -> u64 {
         std::fs::File::metadata(self)
             .map(|meta| meta.len())
             .unwrap_or(0)
@@ -63,13 +63,13 @@ impl TransferPlan {
         })
     }
 
-    pub fn from_file(file: &mut File) -> Result<Self, EngineError> {
-        Self::from_source(&mut *file)
+    pub fn from_file(file: &File) -> Result<Self, EngineError> {
+        Self::from_source(file)
     }
 
     /// Hashes every chunk of `source` in CHUNK_SIZE steps.
     pub fn from_source(source: &dyn ChunkSource) -> Result<Self, EngineError> {
-        let size = source.len();
+        let size = source.size();
         let count = chunk_count(size)?;
         let mut sha256 = Sha256::new();
         let mut blake3 = Hasher::new();

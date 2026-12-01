@@ -22,4 +22,8 @@ pub enum EngineError {
     UnknownTransfer(u64),
     #[error("peer I/O failed: {0}")]
     Peer(String),
+    /// The data stream ended without a frame; a resumed transfer with nothing
+    /// left to send ends this way.
+    #[error("data stream ended")]
+    EndOfStream,
 }

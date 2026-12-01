@@ -309,6 +309,12 @@ impl Session {
         Ok(self.connection.accept_uni().await?)
     }
 
+    /// Splits the session so one task reads the control stream while another
+    /// accepts data streams, as a `select!` over both would need conflicting borrows.
+    pub fn into_parts(self) -> (quinn::Connection, SessionCore) {
+        (self.connection, self.core)
+    }
+
     pub fn close(&self) {
         self.connection.close(0u32.into(), b"closed");
     }

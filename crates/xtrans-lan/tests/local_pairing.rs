@@ -42,10 +42,13 @@ async fn local_pair_ping_and_trusted_reconnect() {
     result_a.unwrap();
     result_b.unwrap();
 
-    let ping_a = initiator.ping();
-    let control_b = responder.respond_to_control();
-    let (rtt, _) = tokio::join!(ping_a, control_b);
-    assert!(rtt.unwrap() < 1000);
+    // Keepalive traffic is answered by the responder without surfacing it;
+    // the responder runs in the background until the ping round trip is done.
+    let control_b =
+        tokio::spawn(async move { while responder.respond_to_control().await.is_ok() {} });
+    let rtt = initiator.ping().await.unwrap();
+    assert!(rtt < 1000);
+    control_b.abort();
 
     let reconnect_a = a.reconnect(identity_b.device_id(), addr);
     let accept = b.accept_reconnect();

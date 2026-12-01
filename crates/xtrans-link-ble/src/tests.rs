@@ -338,7 +338,12 @@ async fn noise_session_runs_over_a_paired_ble_link() {
     hello_b.unwrap();
     assert_eq!(a.peer_hello().name, "phone");
 
-    let (rtt, replied) = tokio::join!(a.ping(), b.respond_to_control());
-    replied.unwrap();
-    assert!(rtt.unwrap() < 5_000);
+    // Keepalive traffic is answered in the background and never surfaced.
+    let responder = tokio::spawn(async move { while b.respond_to_control().await.is_ok() {} });
+    let rtt = tokio::time::timeout(std::time::Duration::from_secs(5), a.ping())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rtt < 5_000);
+    responder.abort();
 }

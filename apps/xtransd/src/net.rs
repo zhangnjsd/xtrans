@@ -31,10 +31,18 @@ use xtrans_proto::{
 use xtrans_public::RelayClient;
 
 const KEEPALIVE: Duration = Duration::from_secs(15);
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) type Result<T, E = xtrans_lan::Error> = std::result::Result<T, E>;
+/// A data stream whose write side can be ended, so a reader waiting for chunks
+/// sees end of stream instead of waiting for a frame that never comes.
+pub(crate) trait DataStream: FrameIo {
+    /// Ends the write side; the default suits transports without one.
+    fn finish(&mut self) {}
+}
+
 pub(crate) type DataIoFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Box<dyn FrameIo>>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<Box<dyn DataStream>>> + Send + 'a>>;
 /// Result of completing a pairing: the live session, on any transport.
 pub(crate) type PairingFuture = Pin<Box<dyn Future<Output = Result<Box<dyn PeerSession>>> + Send>>;
 /// Pairing requests waiting for the user, keyed by peer id.
@@ -223,6 +231,27 @@ pub(crate) struct Ctx {
     >,
     /// Live peer sessions, shared with tasks that establish new ones.
     pub(crate) inboxes: Inbox,
+    /// Transport each incoming offer arrived on, so the decision returns the way it came.
+    pub(crate) offer_transports: Arc<std::sync::Mutex<HashMap<u64, xtrans_routing::Transport>>>,
+    /// Transfers in progress, by peer. Both ends keep their state here so a
+    /// session over a better link can take a transfer over (PROTOCOL 8.4).
+    pub(crate) transfers: Arc<std::sync::Mutex<HashMap<[u8; 8], ActiveTransfer>>>,
+}
+
+/// A session's hold on the peer's outbound transfer; the shared table names
+/// the lease that currently streams.
+pub(crate) type Lease = Arc<tokio::sync::Mutex<Option<Outbound>>>;
+
+/// The receiver of an inbound transfer, shared between sessions of one peer.
+pub(crate) type InboundSlot = Arc<tokio::sync::Mutex<Option<Receiver>>>;
+
+/// A transfer in progress, owned by the shared table rather than by one session.
+#[derive(Clone)]
+pub(crate) enum ActiveTransfer {
+    /// We send; the session that currently streams chunks holds the lease.
+    Outbound(Lease),
+    /// We receive into this receiver, whatever session the chunks arrive on.
+    Inbound(InboundSlot),
 }
 
 /// A command from the daemon: either for one peer or for the network layer itself.
@@ -336,6 +365,8 @@ pub async fn run(
         p2p_pending: Arc::default(),
         p2p_replies: Arc::default(),
         inboxes: Arc::default(),
+        offer_transports: Arc::default(),
+        transfers: Arc::default(),
         clipboard: config.clipboard,
     };
     let mut shutdown = shutdown;
@@ -441,6 +472,15 @@ pub async fn run(
                         begin_pairing(&ctx, Box::new(PendingPairing { session, request }));
                     }
                     Command::Connect { addr, peer_id } => {
+                        // Discovery may have reconnected this peer a moment earlier; a
+                        // second session over the same transport would race the first
+                        // one for the peer's frames.
+                        if let Some(id) = peer_id
+                            && has_transport(&inboxes, id, xtrans_routing::Transport::Lan)
+                        {
+                            tracing::debug!(%addr, "LAN session already running");
+                            continue;
+                        }
                         // A trusted peer runs the pre-shared-key handshake and is ready right
                         // after the HELLO exchange; anything else falls back to pairing.
                         match peer_id
@@ -548,7 +588,7 @@ fn transport_of(name: &str) -> xtrans_routing::Transport {
 }
 
 /// An outbound file transfer in progress.
-struct Outbound {
+pub(crate) struct Outbound {
     sender: Sender,
     /// Set once TRANSFER_END was sent; the peer confirms it with its own TRANSFER_END.
     ending: bool,
@@ -664,7 +704,13 @@ async fn route_outbox(
         // Signalling frames are tiny and ride the relay session they
         // arrived on; routing does not choose a transport for them.
         Outbox::P2pOffer(_) | Outbox::P2pAnswer(_) => (0, PayloadKind::Text),
-        Outbox::TransferDecision { .. } => return peers_first(inboxes, id),
+        Outbox::TransferDecision { tid, .. } => {
+            // The receiver that holds the pending offer must get the decision, not
+            // whatever transport scores best right now.
+            let recorded = ctx.offer_transports.lock().unwrap().get(tid).copied();
+            let wanted = recorded.filter(|transport| has_transport(inboxes, id, *transport));
+            return wanted.or_else(|| peers_first(inboxes, id));
+        }
     };
     let engine = ctx.router.lock().unwrap().clone();
     let decision = match engine.route(&profiles, &RoutingRequest::new(size, kind), None) {
@@ -790,6 +836,9 @@ pub(crate) fn spawn_peer<S: PeerSession + 'static>(ctx: &Ctx, inboxes: &Inbox, s
     let capabilities = session.peer_hello().caps.bits();
     let transport = session.transport();
     let (tx, rx) = mpsc::channel(16);
+    // Two sessions for one peer over one transport would both receive its
+    // frames; the previous task ends once its channel is gone, which happens
+    // when the dropped sender closes it.
     inboxes
         .lock()
         .unwrap()
@@ -824,15 +873,29 @@ async fn peer_task<S: PeerSession>(
 ) {
     let mut engine = Engine::new();
     let mut pending: Option<(Receiver, TransferAccept)> = None;
-    let mut outbound: Option<Outbound> = None;
+    // This session's lease on the peer's outbound transfer. A session over a
+    // better link replaces the lease in the shared table (PROTOCOL 8.4); the
+    // loop below then stops streaming and leaves the file to the new session.
+    let lease: Lease = Arc::default();
     let mut deferred: Vec<Frame> = Vec::new();
+    // An inbound transfer the previous session left unfinished continues on
+    // this one: tell the sender what we already have, then wait for chunks.
+    if let Err(error) = resume_inbound(&ctx, &mut session, &mut engine, &mut deferred).await {
+        tracing::debug!(%error, peer = %display_id(id), "continuing inbound transfer failed");
+        Box::new(session).close();
+        return;
+    }
     let mut last_seen = tokio::time::Instant::now();
     let result = loop {
         tokio::select! {
             _ = tokio::time::sleep_until(last_seen + KEEPALIVE) => {
-                match session.ping().await {
-                    Ok(_) => last_seen = tokio::time::Instant::now(),
-                    Err(error) => break Err::<(), xtrans_lan::Error>(error),
+                // A link that swallows a ping without answering is gone; a BLE
+                // write to a restarted peer never fails on its own.
+                let ping = tokio::time::timeout(PING_TIMEOUT, session.ping()).await;
+                match ping {
+                    Ok(Ok(_)) => last_seen = tokio::time::Instant::now(),
+                    Ok(Err(error)) => break Err::<(), xtrans_lan::Error>(error),
+                    Err(_) => break Err::<(), xtrans_lan::Error>(xtrans_lan::Error::Timeout(PING_TIMEOUT)),
                 }
             }
             frame = session.respond_to_control() => {
@@ -844,7 +907,7 @@ async fn peer_task<S: PeerSession>(
                 let mut inbox = vec![frame];
                 let failure = loop {
                     let Some(frame) = inbox.pop() else { break None };
-                    if let Err(error) = handle_frame(&ctx, &mut session, &mut engine, &mut pending, &mut outbound, &mut inbox, frame).await {
+                    if let Err(error) = handle_frame(&ctx, &mut session, &mut engine, &mut pending, &lease, &mut inbox, frame).await {
                         break Some(error);
                     }
                 };
@@ -854,12 +917,12 @@ async fn peer_task<S: PeerSession>(
             }
             command = rx.recv() => {
                 let Some(command) = command else { break Err(xtrans_lan::Error::Closed) };
-                if let Err(error) = handle_command(&ctx, &mut session, &mut engine, &mut pending, &mut outbound, &mut deferred, command).await {
+                if let Err(error) = handle_command(&ctx, &mut session, &mut engine, &mut pending, &lease, &mut deferred, command).await {
                     break Err(error);
                 }
                 let failure = loop {
                     let Some(frame) = deferred.pop() else { break None };
-                    if let Err(error) = handle_frame(&ctx, &mut session, &mut engine, &mut pending, &mut outbound, &mut deferred, frame).await {
+                    if let Err(error) = handle_frame(&ctx, &mut session, &mut engine, &mut pending, &lease, &mut deferred, frame).await {
                         break Some(error);
                     }
                 };
@@ -904,7 +967,7 @@ async fn handle_command<S: PeerSession>(
     session: &mut S,
     engine: &mut Engine,
     pending: &mut Option<(Receiver, TransferAccept)>,
-    outbound: &mut Option<Outbound>,
+    lease: &Lease,
     deferred: &mut Vec<Frame>,
     command: Outbox,
 ) -> Result<(), xtrans_lan::Error> {
@@ -922,9 +985,13 @@ async fn handle_command<S: PeerSession>(
                 .await
                 .map_err(engine_error)?;
         }
-        Outbox::SendFiles(paths) => send_files(ctx, session, outbound, None, paths).await?,
+        Outbox::SendFiles(paths) => send_files(ctx, session, lease, None, paths).await?,
         Outbox::Resume { tid, path } => {
-            send_files(ctx, session, outbound, Some(tid), vec![path]).await?
+            // An interrupted file may be gone or unreadable by now; that must not
+            // cost the session.
+            if let Err(error) = send_files(ctx, session, lease, Some(tid), vec![path]).await {
+                tracing::warn!(tid, %error, "resuming interrupted transfer failed");
+            }
         }
         Outbox::TransferDecision { tid, accept } => {
             let Some((receiver, reply)) = pending.take() else {
@@ -934,6 +1001,7 @@ async fn handle_command<S: PeerSession>(
                 *pending = Some((receiver, reply));
                 return Ok(());
             }
+            ctx.offer_transports.lock().unwrap().remove(&tid);
             if !accept {
                 Control(session)
                     .send(&Frame::new(
@@ -960,7 +1028,8 @@ async fn handle_command<S: PeerSession>(
                 .send(&Frame::new(TransferAccept::TYPE, msg::encode(&reply)?))
                 .await
                 .map_err(engine_error)?;
-            receive_transfer(ctx, session, engine, deferred, receiver).await?;
+            let slot = share_inbound(ctx, session.peer_id(), receiver);
+            receive_transfer(ctx, session, engine, deferred, slot).await?;
         }
         Outbox::P2pOffer(candidates) | Outbox::P2pAnswer(candidates) => {
             Control(session)
@@ -1011,7 +1080,7 @@ async fn handle_frame<S: PeerSession>(
     session: &mut S,
     engine: &mut Engine,
     pending: &mut Option<(Receiver, TransferAccept)>,
-    outbound: &mut Option<Outbound>,
+    lease: &Lease,
     deferred: &mut Vec<Frame>,
     frame: Frame,
 ) -> Result<(), xtrans_lan::Error> {
@@ -1019,15 +1088,17 @@ async fn handle_frame<S: PeerSession>(
         ClipPush::TYPE => receive_clip_push(ctx, session, engine, frame).await,
         P2pCandidates::TYPE => crate::p2p::answer(ctx, session.peer_id(), frame).await,
         TransferAccept::TYPE | TransferReject::TYPE => {
-            handle_outbound_reply(ctx, session, outbound, frame).await
+            handle_outbound_reply(ctx, session, lease, frame).await
         }
         TransferEnd::TYPE => {
             let end: TransferEnd = msg::decode(&frame.body)?;
-            let confirmed = outbound
+            let mut held = lease.lock().await;
+            let confirmed = held
                 .as_ref()
                 .is_some_and(|out| out.ending && out.sender.tid() == end.tid && end.ok);
             if confirmed {
-                outbound.take();
+                held.take();
+                ctx.transfers.lock().unwrap().remove(&session.peer_id());
                 let _ = ctx
                     .events
                     .send(NetEvent::TransferDone {
@@ -1042,6 +1113,28 @@ async fn handle_frame<S: PeerSession>(
         TransferOffer::TYPE => {
             let offer: TransferOffer = msg::decode(&frame.body)?;
             let settings = ctx.settings.read().unwrap().clone();
+            // A re-offer of a transfer this peer is still receiving keeps the
+            // receiver it has, so the `have` bitmap already reflects the parts
+            // that arrived over the old link.
+            let tid = offer.tid;
+            // A re-offer of a transfer this peer is still receiving continues on
+            // the receiver it has, so the `have` bitmap already reflects the
+            // parts that arrived over the old link.
+            // A re-offer of a transfer this peer is still receiving continues on
+            // the receiver it has, so the `have` bitmap already reflects the
+            // parts that arrived over the old link.
+            if let Some(slot) = inbound_slot(ctx, session.peer_id(), tid) {
+                let accept = slot
+                    .blocking_lock()
+                    .as_ref()
+                    .map(Receiver::accept)
+                    .expect("unfinished receiver");
+                Control(session)
+                    .send(&Frame::new(TransferAccept::TYPE, msg::encode(&accept)?))
+                    .await
+                    .map_err(engine_error)?;
+                return receive_transfer(ctx, session, engine, deferred, slot).await;
+            }
             let (receiver, accept) =
                 Receiver::open(offer, session.peer_id(), &settings.transfer_dir)
                     .map_err(engine_error)?;
@@ -1058,6 +1151,11 @@ async fn handle_frame<S: PeerSession>(
                 })
                 .await;
             if !settings.auto_accept {
+                ctx.offer_transports
+                    .lock()
+                    .unwrap()
+                    .insert(receiver.tid(), transport_of(session.transport()));
+                let accept = receiver.accept();
                 *pending = Some((receiver, accept));
                 return Ok(());
             }
@@ -1065,7 +1163,8 @@ async fn handle_frame<S: PeerSession>(
                 .send(&Frame::new(TransferAccept::TYPE, msg::encode(&accept)?))
                 .await
                 .map_err(engine_error)?;
-            receive_transfer(ctx, session, engine, deferred, receiver).await
+            let slot = share_inbound(ctx, session.peer_id(), receiver);
+            receive_transfer(ctx, session, engine, deferred, slot).await
         }
         _ => Ok(()),
     }
@@ -1076,18 +1175,32 @@ async fn receive_transfer<S: PeerSession>(
     session: &mut S,
     engine: &mut Engine,
     deferred: &mut Vec<Frame>,
-    mut receiver: Receiver,
+    slot: InboundSlot,
 ) -> Result<(), xtrans_lan::Error> {
     let mut data = session.open_data(true).await?;
     loop {
-        let frame = data.receive().await.map_err(engine_error)?;
+        // A resumed transfer whose parts all arrived earlier closes the data
+        // stream at once; the verification message follows on the control stream.
+        let frame = match data.receive().await {
+            Ok(frame) => frame,
+            Err(xtrans_engine::EngineError::EndOfStream) => break,
+            Err(error) => return Err(engine_error(error)),
+        };
         let chunk: TransferData = msg::decode(&frame.body)?;
-        let done = receiver.receive(chunk).map_err(engine_error)?;
+        let (done, progress) = {
+            let mut held = slot.lock().await;
+            let Some(receiver) = held.as_mut() else {
+                // Another session finished this transfer; nothing left to write.
+                return Ok(());
+            };
+            let done = receiver.receive(chunk).map_err(engine_error)?;
+            (done, (receiver.tid(), receiver.bytes_done()))
+        };
         let _ = ctx
             .events
             .send(NetEvent::TransferProgress {
-                tid: receiver.tid(),
-                bytes_done: receiver.bytes_done(),
+                tid: progress.0,
+                bytes_done: progress.1,
             })
             .await;
         if done {
@@ -1105,7 +1218,16 @@ async fn receive_transfer<S: PeerSession>(
             _ => deferred.push(frame),
         }
     };
-    let path = receiver.verify(&end).map_err(engine_error)?;
+    let path = {
+        let mut held = slot.lock().await;
+        let Some(receiver) = held.as_mut() else {
+            return Ok(());
+        };
+        let path = receiver.verify(&end).map_err(engine_error)?;
+        held.take();
+        path
+    };
+    ctx.transfers.lock().unwrap().remove(&session.peer_id());
     Control(session)
         .send(&Frame::new(TransferEnd::TYPE, msg::encode(&end)?))
         .await
@@ -1124,21 +1246,35 @@ async fn receive_transfer<S: PeerSession>(
 async fn send_files<S: PeerSession>(
     ctx: &Ctx,
     session: &mut S,
-    outbound: &mut Option<Outbound>,
+    lease: &Lease,
     resume: Option<u64>,
     paths: Vec<PathBuf>,
 ) -> Result<(), xtrans_lan::Error> {
-    if outbound.is_some() {
-        return Err(xtrans_lan::Error::Stream(
-            "a transfer is already in progress".into(),
-        ));
+    if let Some(active) = lease.lock().await.as_ref() {
+        // The same transfer can be offered again while it is already running:
+        // every transport that comes up for the peer triggers a resume. That is
+        // not a second transfer, so drop the duplicate instead of deferring it.
+        if active.sender.tid() == resume.unwrap_or(0) {
+            tracing::debug!(
+                tid = active.sender.tid(),
+                "outbound transfer already running"
+            );
+            return Ok(());
+        }
+        // Busy is not a link failure: the file stays unfinished in the store and
+        // is offered again after the current one completes or the peer reconnects.
+        tracing::debug!("outbound send deferred; another transfer is in progress");
+        return Ok(());
     }
+    // An outbound transfer the previous session left unfinished moves to this
+    // session's lease, so its accept continues on this link.
+    adopt_outbound(ctx, session.peer_id(), lease).await;
     let Some(path) = paths.into_iter().next() else {
         return Ok(());
     };
     let file = tokio::fs::File::open(&path).await?.into_std().await;
-    let mut handle = file.try_clone()?;
-    let plan = TransferPlan::from_file(&mut handle).map_err(engine_error)?;
+    let handle = file.try_clone()?;
+    let plan = TransferPlan::from_file(&handle).map_err(engine_error)?;
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -1171,10 +1307,15 @@ async fn send_files<S: PeerSession>(
             transport: session.transport(),
         })
         .await;
-    *outbound = Some(Outbound {
+    let transfer = ActiveTransfer::Outbound(lease.clone());
+    *lease.lock().await = Some(Outbound {
         sender: Sender::new(tid, Chunker::new(file).map_err(engine_error)?),
         ending: false,
     });
+    ctx.transfers
+        .lock()
+        .unwrap()
+        .insert(session.peer_id(), transfer);
     Ok(())
 }
 
@@ -1182,16 +1323,19 @@ async fn send_files<S: PeerSession>(
 async fn handle_outbound_reply<S: PeerSession>(
     ctx: &Ctx,
     session: &mut S,
-    outbound: &mut Option<Outbound>,
+    lease: &Lease,
     frame: Frame,
 ) -> Result<(), xtrans_lan::Error> {
     if frame.message_type == TransferReject::TYPE {
         let reject: TransferReject = msg::decode(&frame.body)?;
-        if outbound
+        let mut held = lease.lock().await;
+        if held
             .as_ref()
             .is_some_and(|out| out.sender.tid() == reject.tid)
         {
-            outbound.take();
+            held.take();
+            drop(held);
+            ctx.transfers.lock().unwrap().remove(&session.peer_id());
             let _ = ctx
                 .events
                 .send(NetEvent::TransferDone {
@@ -1204,17 +1348,28 @@ async fn handle_outbound_reply<S: PeerSession>(
         return Ok(());
     }
     let accept: TransferAccept = msg::decode(&frame.body)?;
-    let Some(mut out) = outbound.take() else {
+    let peer_id = session.peer_id();
+    let Some(mut out) = lease.lock().await.take() else {
         return Ok(());
     };
     if out.sender.tid() != accept.tid {
-        *outbound = Some(out);
+        *lease.lock().await = Some(out);
         return Ok(());
     }
     let started = async {
         let mut batch = out.sender.resume(accept).map_err(engine_error)?;
         let mut data = session.open_data(false).await?;
         loop {
+            // A session over a better link replaced the lease in the shared
+            // table; hand the rest of the file over instead of racing it.
+            if !holds_lease(ctx, &peer_id, lease) {
+                tracing::debug!(
+                    tid = out.sender.tid(),
+                    transport = session.transport(),
+                    "outbound transfer moved to another session"
+                );
+                return Ok::<(), xtrans_lan::Error>(());
+            }
             for chunk in &batch {
                 data.send(&Frame::new(TransferData::TYPE, msg::encode(chunk)?))
                     .await
@@ -1226,6 +1381,9 @@ async fn handle_outbound_reply<S: PeerSession>(
                 break;
             }
         }
+        // A resumed transfer may have nothing left to send; end the stream so
+        // the receiver stops waiting for chunks and reads the verification.
+        data.finish();
         let end = out.sender.finish(1).map_err(engine_error)?;
         Control(session)
             .send(&Frame::new(TransferEnd::TYPE, msg::encode(&end)?))
@@ -1236,11 +1394,132 @@ async fn handle_outbound_reply<S: PeerSession>(
     }
     .await;
     match started {
-        Ok(()) => *outbound = Some(out),
+        Ok(()) => {
+            if holds_lease(ctx, &peer_id, lease) {
+                *lease.lock().await = Some(out);
+            } else {
+                hand_over(ctx, peer_id, lease, out).await;
+            }
+        }
         // The record stays unfinished so a reconnect re-offers it.
-        Err(error) => return Err(error),
+        Err(error) => {
+            *lease.lock().await = Some(out);
+            return Err(error);
+        }
     }
     Ok(())
+}
+
+/// Moves `out` to whichever lease the shared table names for `peer`.
+///
+/// Called by a session that stopped streaming because another session took the
+/// transfer over; the new session picks it up from the table on its next turn.
+async fn hand_over(ctx: &Ctx, peer: [u8; 8], from: &Lease, out: Outbound) {
+    // Clone the target lease and drop the table lock before awaiting its lock.
+    let target = match ctx.transfers.lock().unwrap().get(&peer) {
+        Some(ActiveTransfer::Outbound(target)) if !Arc::ptr_eq(target, from) => {
+            Some(target.clone())
+        }
+        _ => None,
+    };
+    if let Some(target) = target {
+        *target.lock().await = Some(out);
+        return;
+    }
+    ctx.transfers
+        .lock()
+        .unwrap()
+        .insert(peer, ActiveTransfer::Outbound(from.clone()));
+}
+
+/// True while the shared table still names this session's lease for `peer`.
+fn holds_lease(ctx: &Ctx, peer: &[u8; 8], lease: &Lease) -> bool {
+    match ctx.transfers.lock().unwrap().get(peer) {
+        Some(ActiveTransfer::Outbound(current)) => Arc::ptr_eq(current, lease),
+        _ => false,
+    }
+}
+
+/// Adopts an outbound transfer the previous session left in the table.
+async fn adopt_outbound(ctx: &Ctx, peer: [u8; 8], lease: &Lease) {
+    let previous = match ctx.transfers.lock().unwrap().get(&peer) {
+        Some(ActiveTransfer::Outbound(previous)) if !Arc::ptr_eq(previous, lease) => {
+            previous.clone()
+        }
+        _ => return,
+    };
+    if let Some(out) = previous.lock().await.take() {
+        *lease.lock().await = Some(out);
+        ctx.transfers
+            .lock()
+            .unwrap()
+            .insert(peer, ActiveTransfer::Outbound(lease.clone()));
+    }
+}
+
+/// Puts a fresh receiver into the shared table and returns its slot, so a
+/// session over a better link can continue the same transfer.
+fn share_inbound(ctx: &Ctx, peer: [u8; 8], receiver: Receiver) -> InboundSlot {
+    let slot: InboundSlot = Arc::default();
+    *slot.try_lock().expect("fresh slot") = Some(receiver);
+    ctx.transfers
+        .lock()
+        .unwrap()
+        .insert(peer, ActiveTransfer::Inbound(slot.clone()));
+    slot
+}
+
+/// The slot of the peer's unfinished inbound transfer of `tid`, if any.
+fn inbound_slot(ctx: &Ctx, peer: [u8; 8], tid: u64) -> Option<InboundSlot> {
+    let transfer = ctx.transfers.lock().unwrap().get(&peer).cloned()?;
+    match transfer {
+        ActiveTransfer::Inbound(slot) => {
+            let held = slot.blocking_lock();
+            (held.as_ref().is_some_and(|receiver| {
+                receiver.tid() == tid && receiver.bytes_done() < receiver.size()
+            }))
+            .then(|| slot.clone())
+        }
+        ActiveTransfer::Outbound(_) => None,
+    }
+}
+
+/// A new session continues an inbound transfer the previous one left unfinished:
+/// the receiver's `have` bitmap goes to the sender on this link (PROTOCOL 8.4).
+async fn resume_inbound<S: PeerSession>(
+    ctx: &Ctx,
+    session: &mut S,
+    engine: &mut Engine,
+    deferred: &mut Vec<Frame>,
+) -> Result<(), xtrans_lan::Error> {
+    let peer_id = session.peer_id();
+    let Some(transfer) = ctx.transfers.lock().unwrap().get(&peer_id).cloned() else {
+        return Ok(());
+    };
+    let ActiveTransfer::Inbound(slot) = transfer else {
+        return Ok(());
+    };
+    let unfinished = slot.try_lock().ok().is_some_and(|held| {
+        held.iter()
+            .any(|receiver| receiver.bytes_done() < receiver.size())
+    });
+    if !unfinished {
+        return Ok(());
+    }
+    let accept = slot.blocking_lock().as_ref().map(Receiver::accept);
+    let Some(accept) = accept else {
+        return Ok(());
+    };
+    tracing::debug!(
+        tid = accept.tid,
+        transport = session.transport(),
+        "continuing inbound transfer on a new session"
+    );
+    Control(session)
+        .send(&Frame::new(TransferAccept::TYPE, msg::encode(&accept)?))
+        .await
+        .map_err(engine_error)?;
+    receive_transfer(ctx, session, engine, deferred, slot).await
 }
 
 /// One live peer connection. LAN sessions are QUIC-backed; BLE sessions run
@@ -1261,6 +1540,25 @@ pub(crate) trait PeerSession: Send {
     /// Opens the bulk stream for a transfer.
     fn open_data(&mut self, incoming: bool) -> DataIoFuture<'_>;
     fn close(self: Box<Self>);
+}
+
+/// The LAN data stream: ending the write side closes the QUIC stream.
+pub(crate) struct LANStream(DataIo);
+
+impl FrameIo for LANStream {
+    fn send<'a>(&'a mut self, frame: &'a Frame) -> IoFuture<'a, ()> {
+        self.0.send(frame)
+    }
+
+    fn receive<'a>(&'a mut self) -> IoFuture<'a, Frame> {
+        self.0.receive()
+    }
+}
+
+impl DataStream for LANStream {
+    fn finish(&mut self) {
+        let _ = self.0.finish();
+    }
 }
 
 impl PeerSession for Box<dyn PeerSession> {
@@ -1332,11 +1630,12 @@ impl PeerSession for Session {
 
     fn open_data(&mut self, incoming: bool) -> DataIoFuture<'_> {
         Box::pin(async move {
-            let io: Box<dyn FrameIo> = if incoming {
-                Box::new(DataIo::receiver(self.accept_transfer().await?))
+            let io = if incoming {
+                DataIo::receiver(self.accept_transfer().await?)
             } else {
-                Box::new(DataIo::sender(self.open_transfer().await?))
+                DataIo::sender(self.open_transfer().await?)
             };
+            let io: Box<dyn DataStream> = Box::new(LANStream(io));
             Ok(io)
         })
     }

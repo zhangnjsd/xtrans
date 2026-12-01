@@ -38,8 +38,10 @@ impl<S: TrustStore> LanService<S> {
     }
 
     pub fn bind_loopback(identity: Arc<Identity>, trust: S) -> Result<Self> {
-        let server = crate::quic::server_config(&identity)?;
-        let (endpoint, _) = crate::quic::endpoint_on(&identity, Some(server), "127.0.0.1")?;
+        // An ephemeral loopback port: tests run several services at once
+        // and must not collide with each other or with a live daemon.
+        let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let endpoint = crate::quic::endpoint_on_socket(&identity, socket, true)?;
         Ok(Self {
             identity,
             endpoint,

@@ -142,7 +142,7 @@ struct DocumentSource {
 }
 
 impl ChunkSource for DocumentSource {
-    fn len(&self) -> u64 {
+    fn size(&self) -> u64 {
         self.size
     }
 
@@ -211,7 +211,7 @@ struct EngineState {
     // or a reconnect attempt can dial without waiting for a new resolution.
     discovered: HashMap<String, std::net::SocketAddr>,
     outgoing: HashMap<u64, String>,
-    incoming: HashMap<u64, xtrans_proto::msg::TransferOffer>,
+    incoming: HashMap<u64, (String, xtrans_proto::msg::TransferOffer)>,
     /// Outbound chunkers, kept until the peer accepts the offer.
     senders: HashMap<u64, Sender>,
     receivers: HashMap<u64, Receiver>,
@@ -486,7 +486,11 @@ impl EngineCore {
                     crate::lan::LanEvent::Connected(peer) => engine.lan_connected(peer),
                     crate::lan::LanEvent::Offline(id) => engine.lan_offline(id),
                     crate::lan::LanEvent::Frame(peer, bytes) => {
-                        let _ = engine.receive_frame(peer, bytes);
+                        if let Err(error) = engine.receive_frame(peer, bytes) {
+                            engine.emit(MobileEvent::Error {
+                                detail: format!("frame rejected: {error}"),
+                            });
+                        }
                     }
                     crate::lan::LanEvent::Failure(detail) => {
                         engine.emit(MobileEvent::Error { detail })
@@ -753,7 +757,7 @@ impl EngineCore {
             xtrans_proto::msg::TransferEnd::TYPE => {
                 let end = msg::decode::<xtrans_proto::msg::TransferEnd>(&frame.body)
                     .map_err(protocol_error)?;
-                self.finish_incoming(end)
+                self.finish_incoming(peer_id, end)
             }
 
             xtrans_proto::msg::TransferProgress::TYPE => {
@@ -938,28 +942,31 @@ impl EngineCore {
         };
         let name = offer.name.clone();
         let mime = offer.mime.clone();
-        let (sender, mut message) = self
-            .runtime
-            .block_on(self.runtime.spawn_blocking(move || {
-                let chunker = Chunker::with_source(Box::new(source)).map_err(engine_error)?;
-                let message = chunker
-                    .plan()
-                    .offer(0, name, 1, Some(mime), rand::rng().random::<u32>().max(1))
-                    .map_err(engine_error)?;
-                Ok::<_, MobileError>((Sender::new(0, chunker), message))
-            }))
-            .map_err(|error| MobileError::Io {
-                detail: error.to_string(),
-            })??;
+        // The offer and every chunk carry the same transfer id.
         let tid = {
             let mut state = self.state();
             let tid = state.next_transfer;
             state.next_transfer += 1;
             state.outgoing.insert(tid, peer_id.clone());
-            state.senders.insert(tid, sender);
             tid
         };
-        message.tid = tid;
+        let (sender, message) = self
+            .runtime
+            .block_on(self.runtime.spawn_blocking(move || {
+                let chunker = Chunker::with_source(Box::new(source)).map_err(engine_error)?;
+                let message = chunker
+                    .plan()
+                    .offer(tid, name, 1, Some(mime), rand::rng().random::<u32>().max(1))
+                    .map_err(engine_error)?;
+                Ok::<_, MobileError>((Sender::new(tid, chunker), message))
+            }))
+            .map_err(|error| MobileError::Io {
+                detail: error.to_string(),
+            })
+            .inspect_err(|_| {
+                self.state().outgoing.remove(&tid);
+            })??;
+        self.state().senders.insert(tid, sender);
         self.send_frame(
             &peer_id,
             Frame::new(
@@ -986,14 +993,14 @@ impl EngineCore {
     ) -> Result<(), MobileError> {
         let incoming = IncomingFile {
             transfer_id: offer.tid,
-            peer_id,
+            peer_id: peer_id.clone(),
             name: offer.name.clone(),
             size: offer.size,
             mime: offer.mime.clone(),
             chunk_size: offer.chunk_size,
             chunk_count: offer.chunk_count,
         };
-        self.state().incoming.insert(offer.tid, offer);
+        self.state().incoming.insert(offer.tid, (peer_id, offer));
         self.emit(MobileEvent::FileOfferReceived { offer: incoming });
         Ok(())
     }
@@ -1002,7 +1009,7 @@ impl EngineCore {
         self.require_running()?;
         let (peer, reply) = {
             let mut state = self.state();
-            let Some(offer) = state.incoming.get(&transfer_id).cloned() else {
+            let Some((peer, offer)) = state.incoming.get(&transfer_id).cloned() else {
                 return Err(MobileError::InvalidInput {
                     detail: "unknown incoming transfer".into(),
                 });
@@ -1010,7 +1017,7 @@ impl EngineCore {
             if !accepted {
                 state.incoming.remove(&transfer_id);
                 (
-                    offer.name,
+                    peer,
                     Frame::new(
                         xtrans_proto::msg::TransferReject::TYPE,
                         msg::encode(&xtrans_proto::msg::TransferReject {
@@ -1025,12 +1032,12 @@ impl EngineCore {
                 // The receive directory belongs to the platform; the peer id is
                 // only recorded in the resume metadata.
                 let directory = self.files.receive_dir()?;
-                let peer = crate::lan::hex16(&offer.name).unwrap_or([0; 8]);
+                let peer_device = crate::lan::hex16(&peer).unwrap_or([0; 8]);
                 let (receiver, accept) =
-                    Receiver::open(offer.clone(), peer, directory).map_err(engine_error)?;
+                    Receiver::open(offer.clone(), peer_device, directory).map_err(engine_error)?;
                 state.receivers.insert(transfer_id, receiver);
                 (
-                    offer.name,
+                    peer,
                     Frame::new(
                         xtrans_proto::msg::TransferAccept::TYPE,
                         msg::encode(&accept).map_err(protocol_error)?,
@@ -1049,14 +1056,15 @@ impl EngineCore {
             });
         };
         let tid = data.tid;
-        let done = receiver.receive(data).map_err(engine_error)?;
-        let incoming = state.incoming.get(&tid).cloned();
+        receiver.receive(data).map_err(engine_error)?;
+        let receiver_bytes = receiver.bytes_done();
+        let incoming = state.incoming.get(&tid).map(|(_, offer)| offer.clone());
         drop(state);
         if let Some(incoming) = incoming {
             self.emit(MobileEvent::TransferProgress {
                 transfer_id: tid,
                 name: incoming.name,
-                bytes_done: if done { incoming.size } else { 0 },
+                bytes_done: receiver_bytes,
                 total_bytes: incoming.size,
                 rate_kib_s: 0,
                 direction: crate::TransferDirection::Receiving,
@@ -1066,12 +1074,16 @@ impl EngineCore {
         Ok(())
     }
 
-    fn finish_incoming(&self, end: xtrans_proto::msg::TransferEnd) -> Result<(), MobileError> {
+    fn finish_incoming(
+        &self,
+        peer_id: String,
+        end: xtrans_proto::msg::TransferEnd,
+    ) -> Result<(), MobileError> {
         let size = self
             .state()
             .incoming
             .remove(&end.tid)
-            .map(|offer| offer.size)
+            .map(|(_, offer)| offer.size)
             .unwrap_or(0);
         if !end.ok {
             self.emit(MobileEvent::TransferProgress {
@@ -1095,6 +1107,14 @@ impl EngineCore {
             .unwrap_or_else(|| end.tid.to_string());
         self.files
             .commit(path.to_string_lossy().to_string(), name.clone())?;
+        // PROTOCOL 7.3: the receiver echoes TRANSFER_END once verification passes.
+        self.send_frame(
+            &peer_id,
+            Frame::new(
+                xtrans_proto::msg::TransferEnd::TYPE,
+                msg::encode(&end).map_err(protocol_error)?,
+            ),
+        )?;
         self.emit(MobileEvent::TransferProgress {
             transfer_id: end.tid,
             name,
