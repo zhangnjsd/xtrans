@@ -43,6 +43,11 @@ impl Engine {
         self.clipboard.receive(push, sink, now_ms).await
     }
 
+    /// Marks a clipboard item whose content arrived as a transfer as applied.
+    pub fn apply_clip_blob(&mut self, push: &ClipPush, now_ms: u64) {
+        self.clipboard.apply_blob(push, now_ms);
+    }
+
     pub async fn send_data(
         &self,
         io: &mut impl FrameIo,

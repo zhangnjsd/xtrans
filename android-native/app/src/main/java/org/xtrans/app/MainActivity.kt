@@ -18,31 +18,66 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import org.xtrans.core.ShellClipboard
 import org.xtrans.core.XtransRuntime
+import rikka.shizuku.Shizuku
 import uniffi.xtrans.ConnectionState
 import uniffi.xtrans.MobileEvent
 
+private const val REQUEST_SHIZUKU = 7101
+
 class MainActivity : ComponentActivity() {
     private val runtime by lazy { (application as XtransApplication).runtime }
+    private val shizukuResult = Shizuku.OnRequestPermissionResultListener { requestCode, _ ->
+        if (requestCode == REQUEST_SHIZUKU) runtime.refreshBackgroundClipboard()
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handleShare(intent)
-        setContent { MaterialTheme { XtransScreen(runtime, ::startSync, ::openBatterySettings) } }
+        Shizuku.addRequestPermissionResultListener(shizukuResult)
+        val deliveredText = handleShare(intent)
+        setContent { MaterialTheme { XtransScreen(runtime, ::startSync, ::openBatterySettings, ::requestShizuku) } }
+        if (deliveredText) finish()
+    }
+
+    override fun onDestroy() {
+        Shizuku.removeRequestPermissionResultListener(shizukuResult)
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleShare(intent)
+        // A share or text-selection launch only delivers text, so the screen closes again.
+        if (handleShare(intent)) finish()
     }
 
-    private fun handleShare(intent: Intent?) {
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Clipboard reads are only allowed while the app has focus.
+        if (hasFocus) runtime.pollClipboard()
+    }
+
+    /** Returns true when the intent carried text, which is sent without showing the screen. */
+    private fun handleShare(intent: Intent?): Boolean {
+        val text = when (intent?.action) {
+            Intent.ACTION_PROCESS_TEXT -> intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
+            Intent.ACTION_SEND -> intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            else -> null
+        }
+        if (!text.isNullOrEmpty()) {
+            if (!runtime.shareText(text)) startSync()
+            return true
+        }
         val uri = if (android.os.Build.VERSION.SDK_INT >= 33) intent?.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
         else @Suppress("DEPRECATION") intent?.getParcelableExtra(Intent.EXTRA_STREAM)
         if (intent?.action == Intent.ACTION_SEND && uri != null) runCatching { runtime.sharedOffer = runtime.files.offer(uri) }
+        return false
     }
 
     private fun startSync() = XtransService.start(this)
+    private fun requestShizuku() {
+        if (ShellClipboard.installed()) runCatching { Shizuku.requestPermission(REQUEST_SHIZUKU) }.onFailure { runtime.toast("Shizuku could not be reached") }
+    }
     private fun openBatterySettings() {
         try { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))) }
         catch (_: ActivityNotFoundException) { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
@@ -51,18 +86,15 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun XtransScreen(runtime: XtransRuntime, startSync: () -> Unit, batterySettings: () -> Unit) {
+fun XtransScreen(runtime: XtransRuntime, startSync: () -> Unit, batterySettings: () -> Unit, requestShizuku: () -> Unit) {
     val events by runtime.events.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
     var permissionsGranted by remember { mutableStateOf(PermissionSupport.hasRequiredPermissions(context)) }
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permissionsGranted = PermissionSupport.hasRequiredPermissions(context) }
-    var clipboardEnabled by remember { mutableStateOf(false) }
-    var autoReceive by remember { mutableStateOf(true) }
-    // The engine only learns about the switch when it changes, so its own
-    // default would otherwise disagree with what the screen shows.
-    LaunchedEffect(Unit) {
-        runCatching { runtime.setAutoReceive(autoReceive) }
-    }
+    var clipboardEnabled by remember { mutableStateOf(runtime.clipboardEnabled) }
+    val backgroundClipboard by runtime.backgroundClipboard.collectAsStateWithLifecycle()
+    val shizukuInstalled by runtime.shizukuInstalled.collectAsStateWithLifecycle()
+    var autoReceive by remember { mutableStateOf(runtime.autoReceive) }
     // The peer chosen for the next picked file; null keeps the offer until a target is chosen.
     var selectedPeer by remember { mutableStateOf<String?>(null) }
     var acceptedOffers by remember { mutableStateOf(setOf<ULong>()) }
@@ -75,14 +107,19 @@ fun XtransScreen(runtime: XtransRuntime, startSync: () -> Unit, batterySettings:
         }
     }
     val peers = events.mapNotNull { (it as? MobileEvent.PeerConnected)?.let { peer -> peer.deviceId to peer.name } }.distinctBy { it.first }
-    val offers = events.mapNotNull { (it as? MobileEvent.FileOfferReceived)?.offer }
+    // Offers whose transfer already started or finished are no longer waiting for the user.
+    val settled = events.filterIsInstance<MobileEvent.TransferProgress>().map { it.transferId }.toSet()
+    val offers = events.mapNotNull { (it as? MobileEvent.FileOfferReceived)?.offer }.filter { it.transferId !in settled }
     var handledPairings by remember { mutableStateOf(setOf<String>()) }
     val pairing = events.lastOrNull { it is MobileEvent.PairingRequired && it.peerId !in handledPairings } as? MobileEvent.PairingRequired
     val shared = runtime.sharedOffer
     val connection = events.lastOrNull { it is MobileEvent.StateChanged } as? MobileEvent.StateChanged
     val running = connection?.state == ConnectionState.RUNNING
-    val problem = (events.lastOrNull { it is MobileEvent.Error } as? MobileEvent.Error)?.detail
-        ?: connection?.detail?.takeIf { connection.state == ConnectionState.FAILED }
+    // Only the newest event may report a problem, so a recovered session clears its error.
+    var dismissedError by remember { mutableStateOf<String?>(null) }
+    val lastError = (events.lastOrNull() as? MobileEvent.Error)?.detail
+    val problem = (lastError ?: connection?.detail?.takeIf { connection.state == ConnectionState.FAILED && events.lastOrNull() == connection })
+        ?.takeUnless { it == dismissedError }
 
     pairing?.let { request ->
         val answer: (Boolean) -> Unit = { accepted ->
@@ -100,12 +137,20 @@ fun XtransScreen(runtime: XtransRuntime, startSync: () -> Unit, batterySettings:
                 Button(onClick = { if (running) context.stopService(Intent(context, XtransService::class.java)) else startSync() }, enabled = permissionsGranted) {
                     Text(if (running) "Stop nearby sync" else "Start nearby sync")
                 }
-                if (problem != null) Text("Error: $problem", color = MaterialTheme.colorScheme.error)
+                if (problem != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Error: $problem", Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = { dismissedError = problem }) { Text("Dismiss") }
+                }
                 TextButton(onClick = batterySettings) { Text("Allow background activity") }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Clipboard sync", Modifier.weight(1f))
                     Switch(checked = clipboardEnabled, onCheckedChange = { clipboardEnabled = it; runtime.setClipboardEnabled(it) })
                 }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Background clipboard", Modifier.weight(1f))
+                    Text(when { backgroundClipboard -> "through Shizuku"; shizukuInstalled -> "foreground only"; else -> "needs Shizuku" })
+                }
+                if (shizukuInstalled && !backgroundClipboard) Button(onClick = requestShizuku) { Text("Allow background clipboard") }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Accept incoming files", Modifier.weight(1f))
                     Switch(checked = autoReceive, onCheckedChange = { autoReceive = it; runtime.setAutoReceive(it) })
@@ -132,12 +177,13 @@ fun XtransScreen(runtime: XtransRuntime, startSync: () -> Unit, batterySettings:
                 } }
             }
             item { Text("Activity", style = MaterialTheme.typography.titleMedium) }
-            items(events.filterIsInstance<MobileEvent.TransferProgress>()) { progress ->
+            // One row per transfer; associateBy keeps the latest state of each.
+            items(events.filterIsInstance<MobileEvent.TransferProgress>().associateBy { it.transferId }.values.toList()) { progress ->
                 Text(progress.name.ifBlank { "Transfer ${progress.transferId}" })
                 LinearProgressIndicator(progress = { if (progress.totalBytes == 0uL) 0f else (progress.bytesDone.toFloat() / progress.totalBytes.toFloat()).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
                 Text("${progress.bytesDone} / ${progress.totalBytes} bytes · ${progress.status}")
             }
-            items(events.filterIsInstance<MobileEvent.ClipboardReceived>()) { clip -> Text("Clipboard: ${clip.preview}") }
+            items(events.filterIsInstance<MobileEvent.ClipboardReceived>().takeLast(5)) { clip -> Text("Clipboard: ${clip.preview}") }
         }
     }
 }

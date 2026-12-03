@@ -26,7 +26,7 @@ use xtrans_proto::{
     frame::Frame,
     msg::{
         self, ClipAck, ClipPush, Hello, Message as _, P2pCandidates, Platform, Pong,
-        TransferAccept, TransferData, TransferEnd, TransferOffer, TransferReject,
+        TransferAccept, TransferCancel, TransferData, TransferEnd, TransferOffer, TransferReject,
     },
 };
 use xtrans_public::RelayClient;
@@ -52,9 +52,15 @@ pub(crate) type PairingFuture = Pin<Box<dyn Future<Output = Result<Box<dyn PeerS
 pub(crate) type PendingPairs = Arc<std::sync::Mutex<HashMap<[u8; 8], Box<dyn PendingPair>>>>;
 
 /// Instruction from the daemon to one peer task.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Outbox {
     Clip(xtrans_proto::msg::ClipPush),
+    /// A clipboard item too large for inline delivery: the push announces it
+    /// and the content follows as a transfer (PROTOCOL §5.4).
+    ClipBlob {
+        push: xtrans_proto::msg::ClipPush,
+        content: Arc<[u8]>,
+    },
     SendFiles(Vec<PathBuf>),
     /// Re-offer a file with the original transfer id so the peer can resume.
     Resume {
@@ -269,7 +275,20 @@ pub(crate) struct Ctx {
     pub(crate) transfers: Arc<std::sync::Mutex<HashMap<[u8; 8], ActiveTransfer>>>,
     /// Last LAN address of each trusted peer, for reconnects after a session drops.
     pub(crate) lan_addresses: Arc<std::sync::Mutex<HashMap<[u8; 8], SocketAddr>>>,
+    pub(crate) clip_blobs: Arc<std::sync::Mutex<ClipBlobs>>,
 }
+
+/// Clipboard items whose content travels as a transfer (PROTOCOL §5.4).
+#[derive(Default)]
+pub(crate) struct ClipBlobs {
+    /// Pushes received without inline content, by item id.
+    awaiting: HashMap<[u8; 16], ClipPush>,
+    /// Inbound clipboard transfers, by transfer id.
+    inbound: HashMap<u64, ClipPush>,
+}
+
+/// `TransferOffer.kind` for clipboard content (PROTOCOL §2.5).
+const TRANSFER_KIND_CLIP_BLOB: u8 = 2;
 
 /// A session's hold on the peer's outbound transfer; the shared table names
 /// the lease that currently streams.
@@ -403,6 +422,7 @@ pub async fn run(
         transfers: Arc::default(),
         lan_addresses: Arc::default(),
         clipboard: config.clipboard,
+        clip_blobs: Arc::default(),
     };
     let mut shutdown = shutdown;
     let inboxes: Inbox = ctx.inboxes.clone();
@@ -774,6 +794,14 @@ async fn route_outbox(
             };
             (size, kind)
         }
+        Outbox::ClipBlob { push, content } => {
+            // Route on the content that follows, not on the announcement frame.
+            let kind = match push.kind {
+                xtrans_proto::msg::ClipKind::Image => PayloadKind::Image,
+                _ => PayloadKind::Text,
+            };
+            (content.len() as u64, kind)
+        }
         Outbox::SendFiles(paths) => {
             let size = paths
                 .first()
@@ -1069,6 +1097,23 @@ async fn handle_command<S: PeerSession>(
                 .await
                 .map_err(engine_error)?;
         }
+        Outbox::ClipBlob { push, content } => {
+            if session.transport() == "ble"
+                && let Err(error) = xtrans_link_ble::check_capacity(push.kind, content.len(), None)
+            {
+                tracing::warn!(%error, "clipboard item skipped; too large for BLE");
+                return Ok(());
+            }
+            engine
+                .send_clipboard(&mut Control(session), &push)
+                .await
+                .map_err(engine_error)?;
+            // The content is only in memory: when another transfer holds the
+            // link it is dropped, and the next copy sends it again.
+            if let Err(error) = send_clip_blob(ctx, session, lease, &push, content).await {
+                tracing::debug!(%error, "clipboard blob not offered");
+            }
+        }
         Outbox::SendFiles(paths) => send_files(ctx, session, lease, None, paths).await?,
         Outbox::Resume { tid, path } => {
             // An interrupted file may be gone or unreadable by now; that must not
@@ -1155,8 +1200,94 @@ async fn receive_clip_push<S: PeerSession>(
                 len: push.len,
             })
             .await;
+    } else if let xtrans_engine::ClipAction::AwaitingFile(push) = action {
+        // The content follows as a transfer carrying the same item id.
+        ctx.clip_blobs
+            .lock()
+            .unwrap()
+            .awaiting
+            .insert(push.item_id, push.clone());
     }
     Ok(())
+}
+
+/// Accepts clipboard content that arrives as a transfer. Clipboard sync is a
+/// setting of its own, so this never waits for the user's file decision.
+async fn receive_clip_blob<S: PeerSession>(
+    ctx: &Ctx,
+    session: &mut S,
+    engine: &mut Engine,
+    deferred: &mut Vec<Frame>,
+    offer: TransferOffer,
+    item_id: Option<[u8; 16]>,
+) -> Result<(), xtrans_lan::Error> {
+    if ctx.clipboard.is_none() {
+        Control(session)
+            .send(&Frame::new(
+                TransferReject::TYPE,
+                msg::encode(&TransferReject {
+                    req: offer.req,
+                    tid: offer.tid,
+                    reason: 1,
+                })?,
+            ))
+            .await
+            .map_err(engine_error)?;
+        return Ok(());
+    }
+    let Some(item_id) = item_id else {
+        return Err(xtrans_lan::Error::InvalidWire(
+            "clipboard transfer without an item id",
+        ));
+    };
+    let push = {
+        let mut blobs = ctx.clip_blobs.lock().unwrap();
+        blobs.awaiting.remove(&item_id).unwrap_or_else(|| ClipPush {
+            item_id,
+            kind: if offer
+                .mime
+                .as_deref()
+                .is_some_and(|mime| mime.starts_with("image/"))
+            {
+                xtrans_proto::msg::ClipKind::Image
+            } else {
+                xtrans_proto::msg::ClipKind::Text
+            },
+            mime: offer.mime.clone().unwrap_or_else(|| "text/plain".into()),
+            len: offer.size,
+            sha256: offer.sha256,
+            inline: None,
+            ts: offer.mtime.unwrap_or_else(now_ms),
+            preview: offer.name.clone(),
+            req: 0,
+        })
+    };
+    ctx.clip_blobs
+        .lock()
+        .unwrap()
+        .inbound
+        .insert(offer.tid, push);
+    let settings = ctx.settings.read().unwrap().clone();
+    let (receiver, accept) =
+        Receiver::open(offer, session.peer_id(), &settings.transfer_dir).map_err(engine_error)?;
+    let _ = ctx
+        .events
+        .send(NetEvent::TransferOffered {
+            tid: receiver.tid(),
+            peer: session.peer_id(),
+            name: receiver.name().to_string(),
+            size: receiver.size(),
+            needs_decision: false,
+            source: None,
+            transport: session.transport(),
+        })
+        .await;
+    Control(session)
+        .send(&Frame::new(TransferAccept::TYPE, msg::encode(&accept)?))
+        .await
+        .map_err(engine_error)?;
+    let slot = share_inbound(ctx, session.peer_id(), receiver);
+    receive_transfer(ctx, session, engine, deferred, slot).await
 }
 
 async fn handle_frame<S: PeerSession>(
@@ -1173,6 +1304,29 @@ async fn handle_frame<S: PeerSession>(
         P2pCandidates::TYPE => crate::p2p::answer(ctx, session.peer_id(), frame).await,
         TransferAccept::TYPE | TransferReject::TYPE => {
             handle_outbound_reply(ctx, session, lease, frame).await
+        }
+        TransferCancel::TYPE => {
+            // The peer gave up on an outbound transfer (PROTOCOL §7.3).
+            let cancel: TransferCancel = msg::decode(&frame.body)?;
+            let mut held = lease.lock().await;
+            if held
+                .as_ref()
+                .is_some_and(|out| out.sender.tid() == cancel.tid && !out.ending)
+            {
+                held.take();
+                drop(held);
+                ctx.transfers.lock().unwrap().remove(&session.peer_id());
+                ctx.clip_blobs.lock().unwrap().inbound.remove(&cancel.tid);
+                let _ = ctx
+                    .events
+                    .send(NetEvent::TransferDone {
+                        tid: cancel.tid,
+                        path: None,
+                        rejected: true,
+                    })
+                    .await;
+            }
+            Ok(())
         }
         TransferEnd::TYPE => {
             let end: TransferEnd = msg::decode(&frame.body)?;
@@ -1211,6 +1365,10 @@ async fn handle_frame<S: PeerSession>(
                     .map_err(engine_error)?;
                 let slot = continuing_slot(ctx, session.peer_id(), tid).expect("checked above");
                 return receive_transfer(ctx, session, engine, deferred, slot).await;
+            }
+            if offer.kind == TRANSFER_KIND_CLIP_BLOB {
+                let item_id = offer.item_id;
+                return receive_clip_blob(ctx, session, engine, deferred, offer, item_id).await;
             }
             let (receiver, accept) =
                 Receiver::open(offer, session.peer_id(), &settings.transfer_dir)
@@ -1306,26 +1464,70 @@ async fn receive_transfer_on<S: PeerSession>(
             _ => deferred.push(frame),
         }
     };
-    let path = {
+    let (path, blob) = {
         let mut held = slot.lock().await;
         let Some(receiver) = held.as_mut() else {
             return Ok(());
         };
         let path = receiver.verify(&end).map_err(engine_error)?;
         held.take();
-        path
+        let blob = ctx.clip_blobs.lock().unwrap().inbound.remove(&end.tid);
+        (path, blob)
     };
     ctx.transfers.lock().unwrap().remove(&session.peer_id());
     Control(session)
         .send(&Frame::new(TransferEnd::TYPE, msg::encode(&end)?))
         .await
         .map_err(engine_error)?;
+    // Clipboard content never becomes a file for the user; it lands in the
+    // clipboard and the verified copy is removed.
+    let path = match blob {
+        Some(push) => {
+            if let Err(error) = apply_clip_blob(ctx, session.peer_id(), engine, &push, &path).await
+            {
+                tracing::warn!(%error, "clipboard content not applied");
+            }
+            None
+        }
+        None => Some(path),
+    };
     let _ = ctx
         .events
         .send(NetEvent::TransferDone {
             tid: end.tid,
-            path: Some(path),
+            path,
             rejected: false,
+        })
+        .await;
+    Ok(())
+}
+
+async fn apply_clip_blob(
+    ctx: &Ctx,
+    peer: [u8; 8],
+    engine: &mut Engine,
+    push: &ClipPush,
+    path: &std::path::Path,
+) -> Result<(), xtrans_lan::Error> {
+    let Some(clipboard) = ctx.clipboard.clone() else {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    };
+    let bytes = tokio::fs::read(path).await?;
+    let _ = std::fs::remove_file(path);
+    let mut clipboard = clipboard.lock().await;
+    xtrans_engine::io::ClipboardSink::apply(&mut *clipboard, &bytes)
+        .await
+        .map_err(engine_error)?;
+    engine.apply_clip_blob(push, now_ms());
+    let _ = ctx
+        .events
+        .send(NetEvent::ClipboardApplied {
+            peer,
+            preview: push.preview.clone(),
+            sha256: push.sha256,
+            mime: push.mime.clone(),
+            len: push.len,
         })
         .await;
     Ok(())
@@ -1398,6 +1600,71 @@ async fn send_files<S: PeerSession>(
     let transfer = ActiveTransfer::Outbound(lease.clone());
     *lease.lock().await = Some(Outbound {
         sender: Sender::new(tid, Chunker::new(file).map_err(engine_error)?),
+        ending: false,
+    });
+    ctx.transfers
+        .lock()
+        .unwrap()
+        .insert(session.peer_id(), transfer);
+    Ok(())
+}
+
+/// Offers clipboard content that did not fit inline as a transfer.
+async fn send_clip_blob<S: PeerSession>(
+    ctx: &Ctx,
+    session: &mut S,
+    lease: &Lease,
+    push: &ClipPush,
+    content: Arc<[u8]>,
+) -> Result<(), xtrans_lan::Error> {
+    // An interrupted file transfer of a previous session keeps its place.
+    let other_active = match ctx.transfers.lock().unwrap().get(&session.peer_id()) {
+        Some(ActiveTransfer::Outbound(active)) => !Arc::ptr_eq(active, lease),
+        _ => false,
+    };
+    if other_active || lease.lock().await.is_some() {
+        return Err(xtrans_lan::Error::Stream(
+            "another transfer is in progress".into(),
+        ));
+    }
+    let chunker = Chunker::from_bytes(content.to_vec()).map_err(engine_error)?;
+    let name = match push.kind {
+        xtrans_proto::msg::ClipKind::Image => "clipboard.png",
+        _ => "clipboard.txt",
+    };
+    let tid = now_ms();
+    let size = chunker.plan().size;
+    let mut offer = chunker
+        .plan()
+        .offer(
+            tid,
+            name.to_string(),
+            TRANSFER_KIND_CLIP_BLOB,
+            Some(push.mime.clone()),
+            1,
+        )
+        .map_err(engine_error)?;
+    offer.item_id = Some(push.item_id);
+    offer.mtime = Some(push.ts);
+    Control(session)
+        .send(&Frame::new(TransferOffer::TYPE, msg::encode(&offer)?))
+        .await
+        .map_err(engine_error)?;
+    let _ = ctx
+        .events
+        .send(NetEvent::TransferOffered {
+            tid,
+            peer: session.peer_id(),
+            name: name.to_string(),
+            size,
+            needs_decision: false,
+            source: None,
+            transport: session.transport(),
+        })
+        .await;
+    let transfer = ActiveTransfer::Outbound(lease.clone());
+    *lease.lock().await = Some(Outbound {
+        sender: Sender::new(tid, chunker),
         ending: false,
     });
     ctx.transfers

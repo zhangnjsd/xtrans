@@ -114,7 +114,7 @@ impl<S: TrustStore> LanService<S> {
     }
 
     pub async fn reconnect(&self, peer_id: [u8; 8], remote: SocketAddr) -> Result<Session> {
-        self.reconnect_as(peer_id, remote, &HelloProfile::detect(whoami::devicename()))
+        self.reconnect_as(peer_id, remote, &HelloProfile::detect(crate::device_name()))
             .await
     }
 
@@ -153,7 +153,7 @@ impl<S: TrustStore> LanService<S> {
     pub async fn accept_reconnect(&self) -> Result<Session> {
         let incoming = self.endpoint.accept().await.ok_or(crate::Error::Closed)?;
         match self
-            .accept_connection(incoming, &HelloProfile::detect(whoami::devicename()))
+            .accept_connection(incoming, &HelloProfile::detect(crate::device_name()))
             .await?
         {
             Incoming::Trusted(session) => Ok(session),

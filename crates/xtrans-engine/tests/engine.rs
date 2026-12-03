@@ -120,6 +120,35 @@ fn reassembles_out_of_order_and_checks_full_hashes() {
 }
 
 #[test]
+fn memory_chunker_streams_clipboard_content_and_carries_the_item_id() {
+    let directory = tempfile::tempdir().unwrap();
+    let bytes = sample_bytes();
+    let chunker = Chunker::from_bytes(bytes.clone()).unwrap();
+    let mut message = chunker
+        .plan()
+        .offer(9, "clipboard.txt".into(), 2, Some("text/plain".into()), 1)
+        .unwrap();
+    message.item_id = Some([3; 16]);
+    assert_eq!(message.kind, 2);
+    assert_eq!(message.item_id, Some([3; 16]));
+    let (mut receiver, _accept) = Receiver::open(message, [1; 8], directory.path()).unwrap();
+    let mut sender = Sender::new(9, chunker);
+    loop {
+        let batch = sender.next_batch().unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        for chunk in batch {
+            let index = chunk.idx;
+            receiver.receive(chunk).unwrap();
+            sender.acknowledge(index).unwrap();
+        }
+    }
+    let final_path = receiver.verify(&sender.finish(1).unwrap()).unwrap();
+    assert_eq!(fs::read(final_path).unwrap(), bytes);
+}
+
+#[test]
 fn resume_survives_receiver_reopen_and_skips_chunks() {
     let directory = tempfile::tempdir().unwrap();
     let bytes = sample_bytes();

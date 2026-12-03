@@ -19,3 +19,8 @@ pub use xtrans_proto::msg::Platform;
 pub use xtrans_session::{
     ByteStream, HelloProfile, IoByteStream, PairingRequest, SessionCore, SessionError,
 };
+
+/// Host name for HELLO messages when the caller has no configured device name.
+pub(crate) fn device_name() -> String {
+    whoami::devicename().unwrap_or_else(|_| "xtrans".into())
+}

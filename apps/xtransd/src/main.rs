@@ -118,6 +118,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&data_dir)?;
     let identity = Identity::load_or_create(data_dir.join("identity.json"))?;
     let store = Store::open(data_dir.join("xtrans.db"))?;
+    // Transfers without a source (clipboard content, declined or interrupted
+    // inbound offers) cannot outlive the daemon; a previous run's leftovers
+    // would otherwise stay "offered" in the history forever.
+    if let Err(error) = store.expire_unsourced_transfers(STATE_INTERRUPTED) {
+        tracing::warn!(%error, "could not close leftover transfers");
+    }
     if cli.print_id {
         println!("{}", identity.display_id());
         println!("{}", hex(&identity.device_id()));
@@ -209,10 +215,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = tokio::signal::ctrl_c() => break,
             _ = clip_poll.tick() => {
                 if config.clipboard_enabled
-                    && let Some(push) = poll_clipboard(&mut clip_engine, &clipboard).await
+                    && let Some(outbox) = poll_clipboard(&mut clip_engine, &clipboard).await
                 {
                     for peer in &online {
-                        let _ = net_tx.send(net::Command::Peer(*peer, net::Outbox::Clip(push.clone()))).await;
+                        let _ = net_tx.send(net::Command::Peer(*peer, outbox.clone())).await;
                     }
                 }
             }
@@ -291,13 +297,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Some(ipc::IpcCommand::SendClipboard { text, peer_id }) => {
-                    if let Some(push) = make_text_push(&mut clip_engine, &text) {
+                    if let Some(outbox) = make_text_item(&mut clip_engine, &text) {
                         let targets: Vec<[u8; 8]> = match peer_id.as_deref().and_then(decode_id) {
                             Some(peer) => vec![peer],
                             None => live.online.keys().copied().collect(),
                         };
                         for peer in targets {
-                            let _ = net_tx.send(net::Command::Peer(peer, net::Outbox::Clip(push.clone()))).await;
+                            let _ = net_tx.send(net::Command::Peer(peer, outbox.clone())).await;
                         }
                     }
                 }
@@ -549,6 +555,7 @@ struct Live {
 const STATE_OFFERED: i64 = 0;
 const STATE_DECLINED: i64 = 2;
 const STATE_DONE: i64 = 3;
+const STATE_INTERRUPTED: i64 = 4;
 
 fn decode_id(text: &str) -> Option<[u8; 8]> {
     let bytes: Vec<u8> = (0..text.len())
@@ -562,7 +569,7 @@ fn decode_id(text: &str) -> Option<[u8; 8]> {
 async fn poll_clipboard(
     engine: &mut xtrans_engine::Engine,
     clipboard: &Option<Arc<tokio::sync::Mutex<xtrans_clip::DesktopClipboard>>>,
-) -> Option<xtrans_proto::msg::ClipPush> {
+) -> Option<net::Outbox> {
     let clipboard = clipboard.as_ref()?;
     let content = {
         let mut desktop = clipboard.lock().await;
@@ -590,14 +597,25 @@ async fn poll_clipboard(
             rand::random::<u32>() | 1,
         )
         .ok()?;
-    matches!(action, xtrans_engine::ClipAction::Applied(_)).then_some(push)
+    if !matches!(action, xtrans_engine::ClipAction::Applied(_)) {
+        return None;
+    }
+    Some(clip_outbox(push, content.bytes()))
 }
 
-/// Builds an outbound text clipboard push; returns None when the engine rejects it.
-fn make_text_push(
-    engine: &mut xtrans_engine::Engine,
-    text: &str,
-) -> Option<xtrans_proto::msg::ClipPush> {
+/// Small items travel inline; images and long text follow as a transfer (PROTOCOL §5.4).
+fn clip_outbox(push: xtrans_proto::msg::ClipPush, content: &[u8]) -> net::Outbox {
+    match push.inline {
+        Some(_) => net::Outbox::Clip(push),
+        None => net::Outbox::ClipBlob {
+            push,
+            content: Vec::from(content).into(),
+        },
+    }
+}
+
+/// Builds an outbound text clipboard item; returns None when the engine rejects it.
+fn make_text_item(engine: &mut xtrans_engine::Engine, text: &str) -> Option<net::Outbox> {
     let req = rand::random::<u32>() | 1;
     let (push, action) = engine
         .clipboard
@@ -610,7 +628,8 @@ fn make_text_push(
             req,
         )
         .ok()?;
-    matches!(action, xtrans_engine::ClipAction::Applied(_)).then_some(push)
+    matches!(action, xtrans_engine::ClipAction::Applied(_))
+        .then(|| clip_outbox(push, text.as_bytes()))
 }
 
 fn platform_name(code: i64) -> &'static str {
@@ -628,6 +647,7 @@ fn state_name(code: i64) -> &'static str {
         STATE_OFFERED => "offered",
         STATE_DECLINED => "declined",
         STATE_DONE => "done",
+        STATE_INTERRUPTED => "interrupted",
         _ => "active",
     }
 }

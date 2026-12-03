@@ -148,6 +148,15 @@ impl Clipboard {
         self.seen.insert(hash, now_ms);
     }
 
+    /// Completes an item whose content arrived as a transfer instead of inline.
+    /// The local clipboard shows the content afterwards, so the next local poll
+    /// must not send it back.
+    pub fn apply_blob(&mut self, push: &ClipPush, now_ms: u64) {
+        self.record(push.sha256, now_ms, false);
+        self.seen.insert(push.sha256, now_ms);
+        self.applied_hash = Some(push.sha256);
+    }
+
     fn record(&mut self, hash: [u8; 32], now_ms: u64, sending: bool) -> Option<()> {
         self.recent
             .retain(|(_, timestamp)| now_ms.saturating_sub(*timestamp) <= self.heartbeat_ms);

@@ -1,7 +1,7 @@
 use crate::Error;
 use axum::http::{HeaderMap, header::AUTHORIZATION};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use rand::{Rng, rng};
+use rand::{RngExt as _, rng};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 

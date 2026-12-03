@@ -12,7 +12,7 @@ use axum::{
     routing::{get, post, put},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use rand::{Rng, rng};
+use rand::{RngExt as _, rng};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 

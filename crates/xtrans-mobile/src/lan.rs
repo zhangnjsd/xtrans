@@ -164,7 +164,9 @@ impl Lan {
                 self.pending_pairing = None;
                 let _ = self
                     .events
-                    .send(LanEvent::Failure(format!("pairing failed: {error}")))
+                    .send(LanEvent::Failure(format!(
+                        "pairing with {remote} failed: {error}"
+                    )))
                     .await;
                 Err(lan_error(error))
             }
@@ -245,7 +247,9 @@ impl Lan {
             Err(error) => {
                 let _ = self
                     .events
-                    .send(LanEvent::Failure(format!("reconnect failed: {error}")))
+                    .send(LanEvent::Failure(format!(
+                        "reconnecting to {remote} failed: {error}"
+                    )))
                     .await;
             }
         }
@@ -293,13 +297,24 @@ impl Lan {
                         let peer = peer.clone();
                         tokio::spawn(async move {
                             let mut reader = xtrans_lan::DataIo::receiver(stream);
-                            while let Ok(frame) =
-                                xtrans_engine::io::FrameIo::receive(&mut reader).await
+                            // A clean end of stream is the normal close after the
+                            // last chunk; anything else means the transfer broke.
+                            let result =
+                                Self::forward_data(&mut reader, &events, &peer).await;
+                            let expected = matches!(
+                                &result,
+                                Err(xtrans_engine::EngineError::EndOfStream)
+                            ) || matches!(
+                                &result,
+                                Err(xtrans_engine::EngineError::Io(io))
+                                    if io.kind() == std::io::ErrorKind::UnexpectedEof
+                            );
+                            if let Err(error) = result
+                                && !expected
                             {
-                                let Ok(bytes) = frame.encode() else { break };
-                                if events.send(LanEvent::Frame(peer.clone(), bytes)).await.is_err() {
-                                    break;
-                                }
+                                let _ = events
+                                    .send(LanEvent::Failure(format!("data stream failed: {error}")))
+                                    .await;
                             }
                         });
                     }
@@ -318,6 +333,26 @@ impl Lan {
             }
             let _ = events.send(LanEvent::Offline(id_of(&peer))).await;
         });
+    }
+
+    /// Forwards chunks of one data stream until it ends; the first error is returned.
+    async fn forward_data(
+        reader: &mut xtrans_lan::DataIo,
+        events: &mpsc::Sender<LanEvent>,
+        peer: &str,
+    ) -> Result<(), xtrans_engine::EngineError> {
+        loop {
+            let frame = xtrans_engine::io::FrameIo::receive(reader).await?;
+            let Ok(bytes) = frame.encode() else { break };
+            if events
+                .send(LanEvent::Frame(peer.to_string(), bytes))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn is_connected(&self, peer_id: [u8; 8]) -> bool {

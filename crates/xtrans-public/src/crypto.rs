@@ -4,7 +4,7 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use hkdf::Hkdf;
-use rand::{Rng, rng};
+use rand::{RngExt as _, rng};
 use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -60,7 +60,7 @@ impl RelayCipher {
         let mut result = self
             .cipher
             .encrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::from(nonce),
                 Payload {
                     msg: plaintext,
                     aad: &aad,
@@ -83,7 +83,7 @@ impl RelayCipher {
         aad.extend_from_slice(&expires_at.to_be_bytes());
         self.cipher
             .decrypt(
-                XNonce::from_slice(nonce),
+                &XNonce::try_from(nonce).map_err(|_| Error::Crypto)?,
                 Payload {
                     msg: encrypted,
                     aad: &aad,

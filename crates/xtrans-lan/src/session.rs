@@ -72,7 +72,7 @@ impl Session {
             peer_id,
             peer_x25519,
             peer_ed25519,
-            &HelloProfile::detect(whoami::devicename()),
+            &HelloProfile::detect(crate::device_name()),
         )
         .await
     }
@@ -251,7 +251,7 @@ impl Session {
         self.complete_pairing_as(
             identity,
             accepted,
-            &HelloProfile::detect(whoami::devicename()),
+            &HelloProfile::detect(crate::device_name()),
         )
         .await
     }

@@ -1,5 +1,5 @@
 use crate::{Error, Result};
-use rand::{Rng, rng};
+use rand::{RngExt as _, rng};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,

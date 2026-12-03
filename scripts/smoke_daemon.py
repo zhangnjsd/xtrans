@@ -138,6 +138,12 @@ def main() -> int:
         got_b = wait_for(b, lambda s: [h["preview"] for h in s["history"] if h["preview"] == a_text], "B clipboard history")[1]
         print("B received clipboard:", got_b)
 
+        # Content above the inline limit follows as a transfer carrying the item id.
+        large_text = "large clipboard " + state["device_id"] + " " + "x" * 5000
+        a.call("send_clipboard", text=large_text)
+        got_b = wait_for(b, lambda s: [h["preview"] for h in s["history"] if h["preview"] == large_text[:120]], "B large clipboard", timeout=30.0)[1]
+        print("B received clipboard through a transfer:", got_b[0][:40], "...")
+
         # File transfer A -> B with auto-accept on B.
         sample = root / "sample.bin"
         sample.write_bytes(bytes(range(256)) * 4096 + b"tail")

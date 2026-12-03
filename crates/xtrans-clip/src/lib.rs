@@ -48,6 +48,7 @@ pub struct DesktopClipboard {
     applied_hash: Option<[u8; 32]>,
     last_hash: Option<[u8; 32]>,
     oscillation: Option<([u8; 32], Instant)>,
+    read_failure: Option<(String, Instant)>,
 }
 
 impl DesktopClipboard {
@@ -57,6 +58,7 @@ impl DesktopClipboard {
             applied_hash: None,
             last_hash: None,
             oscillation: None,
+            read_failure: None,
         })
     }
 
@@ -79,7 +81,24 @@ impl DesktopClipboard {
     }
 
     pub fn poll(&mut self) -> Result<Option<ClipContent>, ClipError> {
-        let Some(content) = self.read()? else {
+        let content = match self.read() {
+            Ok(content) => content,
+            Err(error) => {
+                // An unreadable selection stays on the clipboard until the user
+                // copies something else, so report it once per quiet period.
+                let text = error.to_string();
+                let quiet = self.read_failure.as_ref().is_none_or(|(previous, at)| {
+                    previous != &text || at.elapsed() > Duration::from_secs(30)
+                });
+                if quiet {
+                    tracing::warn!(%error, "clipboard read failed; retrying quietly");
+                    self.read_failure = Some((text, Instant::now()));
+                }
+                return Ok(None);
+            }
+        };
+        self.read_failure = None;
+        let Some(content) = content else {
             return Ok(None);
         };
         let hash = content.hash();

@@ -55,4 +55,9 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.17.0@aar")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // Clipboard access as the shell user: the system exempts it from the foreground-only rule.
+    api("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+    // ServiceManager and IClipboard are hidden from apps; the exemptions make them callable.
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
 }

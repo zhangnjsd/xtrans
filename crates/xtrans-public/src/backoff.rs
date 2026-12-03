@@ -1,4 +1,4 @@
-use rand::{Rng, rng};
+use rand::{RngExt as _, rng};
 use std::time::Duration;
 
 /// Exponential reconnect backoff with bounded jitter.

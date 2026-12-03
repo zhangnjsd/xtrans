@@ -38,6 +38,25 @@ impl ChunkSource for File {
     }
 }
 
+/// In-memory source for clipboard images and other content that never touches
+/// the filesystem on the sending side.
+impl ChunkSource for Vec<u8> {
+    fn size(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, data: &mut [u8]) -> Result<(), EngineError> {
+        let start = offset as usize;
+        let end = start + data.len();
+        data.copy_from_slice(self.get(start..end).ok_or_else(|| {
+            EngineError::InvalidTransfer(
+                "clipboard content ended before the requested chunk".into(),
+            )
+        })?);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferPlan {
     pub size: u64,
@@ -138,6 +157,10 @@ impl std::fmt::Debug for Chunker {
 impl Chunker {
     pub fn new(file: File) -> Result<Self, EngineError> {
         Self::with_source(Box::new(file))
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, EngineError> {
+        Self::with_source(Box::new(bytes))
     }
 
     pub fn with_source(source: Box<dyn ChunkSource>) -> Result<Self, EngineError> {

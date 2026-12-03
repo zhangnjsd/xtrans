@@ -182,6 +182,8 @@ interface MobileEngine {
     [Throws=MobileError]
     void send_clipboard(string peer_id, ClipSnapshot clip);
     [Throws=MobileError]
+    u32 share_text(string text);
+    [Throws=MobileError]
     u64 send_file(string peer_id, FileOffer offer);
     [Throws=MobileError]
     void accept_file(u64 transfer_id, boolean accepted);

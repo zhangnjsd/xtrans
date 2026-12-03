@@ -957,6 +957,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_xtrans_mobile_checksum_method_mobileengine_set_clipboard_enabled(
     ): Int
+    external fun uniffi_xtrans_mobile_checksum_method_mobileengine_share_text(
+    ): Int
     external fun uniffi_xtrans_mobile_checksum_method_mobileengine_start(
     ): Int
     external fun uniffi_xtrans_mobile_checksum_method_mobileengine_stop(
@@ -1054,6 +1056,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_xtrans_mobile_fn_method_mobileengine_set_clipboard_enabled(`ptr`: Long,`enabled`: Byte,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_xtrans_mobile_fn_method_mobileengine_share_text(`ptr`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Int
     external fun uniffi_xtrans_mobile_fn_method_mobileengine_start(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_xtrans_mobile_fn_method_mobileengine_stop(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1241,6 +1245,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_xtrans_mobile_checksum_method_mobileengine_set_clipboard_enabled() and 0xFFFF) != 44298) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_xtrans_mobile_checksum_method_mobileengine_share_text() and 0xFFFF) != 29111) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_xtrans_mobile_checksum_method_mobileengine_start() and 0xFFFF) != 19111) {
@@ -1818,6 +1825,8 @@ public interface MobileEngineInterface {
     
     fun `setClipboardEnabled`(`enabled`: kotlin.Boolean)
     
+    fun `shareText`(`text`: kotlin.String): kotlin.UInt
+    
     fun `start`()
     
     fun `stop`()
@@ -2139,6 +2148,21 @@ open class MobileEngine: Disposable, AutoCloseable, MobileEngineInterface
 }
     }
     
+    
+
+    
+    @Throws(MobileException::class)override fun `shareText`(`text`: kotlin.String): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileException) { _status ->
+    UniffiLib.uniffi_xtrans_mobile_fn_method_mobileengine_share_text(
+        it,
+        
+        FfiConverterString.lower(`text`),_status)
+}
+    }
+    )
+    }
     
 
     

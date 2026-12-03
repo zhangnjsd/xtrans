@@ -170,6 +170,21 @@ impl Store {
             .collect::<Result<_, _>>()?)
     }
 
+    /// Closes transfers that a previous run left unfinished and that cannot be
+    /// resumed: they have no source file to send again and no live session.
+    pub fn expire_unsourced_transfers(&self, state: i64) -> Result<usize, StoreError> {
+        Ok(self.connection.execute(
+            "UPDATE transfers SET state = ?1, updated_at = ?2 WHERE state IN (0,1) AND source = ''",
+            rusqlite::params![
+                state,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_millis() as i64)
+                    .unwrap_or_default()
+            ],
+        )?)
+    }
+
     /// Marks a transfer as finished or cancelled.
     pub fn finish_transfer(&self, tid: i64, state: i64) -> Result<(), StoreError> {
         self.connection.execute(
