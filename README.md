@@ -7,8 +7,6 @@ Like Windows Phone but never considered cloning screen.
 - Realtime Clipboard sync (Texts & Image) via BLE or LAN
 - Local document transferring
 
-## Supply
-
 ## Build
 
 Tasks run through [just](https://github.com/casey/just); `just` lists them.
