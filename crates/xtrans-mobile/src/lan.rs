@@ -85,19 +85,24 @@ impl Lan {
     /// Accepts incoming connections until the service is closed. Each one is
     /// either a trusted peer reconnecting (`KK`) or a new pairing (`XX`).
     pub(crate) async fn accept_loop(weak: Weak<tokio::sync::Mutex<Lan>>) {
+        let service = match weak.upgrade() {
+            Some(lan) => lan.lock().await.service.clone(),
+            None => return,
+        };
+        let Some(service) = service else { return };
         loop {
-            let Some(service) = weak
-                .upgrade()
-                .and_then(|lan| lan.try_lock().ok().and_then(|lan| lan.service.clone()))
-            else {
-                return;
-            };
             let Some(incoming) = service.endpoint().accept().await else {
                 return;
             };
+            // The handshake runs outside the `Lan` lock: a pairing or a send
+            // holding it for a moment must not stop the next accept.
+            let profile = match weak.upgrade() {
+                Some(lan) => lan.lock().await.profile.clone(),
+                None => return,
+            };
+            let outcome = service.accept_connection(incoming, &profile).await;
             let Some(lan) = weak.upgrade() else { return };
             let mut lan = lan.lock().await;
-            let outcome = service.accept_connection(incoming, &lan.profile).await;
             match outcome {
                 Ok(Incoming::Trusted(session)) => {
                     let peer_id = session.peer_id();

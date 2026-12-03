@@ -648,10 +648,10 @@ impl EngineCore {
                 detail: "NSD device id must be 16 hexadecimal digits".into(),
             });
         }
+        // Android resolves link-local IPv6 as `fe80::…%wlan0`, which is not
+        // a socket address; the IPv4 record of the same device is what we dial.
         let Ok(remote) = format!("{}:{}", peer.host, peer.port).parse() else {
-            return Err(MobileError::InvalidInput {
-                detail: "resolved address is not a socket address".into(),
-            });
+            return Ok(());
         };
         let id = peer.device_id.clone();
         self.state().discovered.insert(id.clone(), remote);
@@ -1000,8 +1000,12 @@ impl EngineCore {
             chunk_size: offer.chunk_size,
             chunk_count: offer.chunk_count,
         };
-        self.state().incoming.insert(offer.tid, (peer_id, offer));
+        let tid = offer.tid;
+        self.state().incoming.insert(tid, (peer_id, offer));
         self.emit(MobileEvent::FileOfferReceived { offer: incoming });
+        if self.state().auto_receive {
+            self.accept_file(tid, true)?;
+        }
         Ok(())
     }
 

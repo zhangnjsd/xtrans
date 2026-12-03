@@ -8,15 +8,15 @@ license = "AGPL-3.0"
 crate-type = ["lib", "cdylib"]
 
 [dependencies]
-blake3 = "1.8.8"
-async-trait = "0.1.89"
+blake3 = "1.8.9"
+async-trait = "0.1.92"
 ciborium = "0.2.2"
-rand = "0.10.0"
-serde = { version = "1.0.228", features = ["derive"] }
-sha2 = "0.10.9"
-thiserror = "2.0.17"
+rand = "0.10.4"
+serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.11.3"
+thiserror = "2.0.21"
 uniffi = { version = "0.33.0", features = ["cli"] }
-tokio = { version = "1.48.0", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
 xtrans-core = { path = "../xtrans-core" }
 xtrans-engine = { path = "../xtrans-engine" }
 xtrans-proto = { path = "../xtrans-proto" }

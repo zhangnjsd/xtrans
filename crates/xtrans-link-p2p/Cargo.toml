@@ -5,10 +5,10 @@ edition = "2024"
 license = "AGPL-3.0"
 
 [dependencies]
-rand = "0.10.0"
-socket2 = "0.6.4"
-thiserror = "2.0.17"
-tokio = { version = "1.48.0", features = ["net", "time"] }
+rand = "0.10.4"
+socket2 = "0.6.5"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["net", "time"] }
 tracing = "0.1.44"
 xtrans-core = { path = "../xtrans-core" }
 xtrans-lan = { path = "../xtrans-lan" }
@@ -17,4 +17,4 @@ xtrans-public = { path = "../xtrans-public" }
 xtrans-session = { path = "../xtrans-session" }
 
 [dev-dependencies]
-tokio = { version = "1.48.0", features = ["macros", "rt-multi-thread", "time", "net"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "net"] }

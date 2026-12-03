@@ -55,6 +55,7 @@ impl PacketIo for BleIo {
 /// reveals the device id.
 struct Link {
     tx: mpsc::UnboundedSender<Notification>,
+    peer: Option<[u8; 8]>,
 }
 
 pub(crate) struct Ble {
@@ -64,6 +65,8 @@ pub(crate) struct Ble {
     events: mpsc::Sender<LanEvent>,
     runtime: tokio::runtime::Handle,
     links: Mutex<HashMap<String, Link>>,
+    /// The server that owns the GATT connections, used to drop a link.
+    gatt: Mutex<Option<Arc<dyn PlatformGattServer>>>,
     sessions: Mutex<HashMap<[u8; 8], mpsc::Sender<Frame>>>,
     /// Handshakes that finished; the user has not confirmed the SAS yet.
     pending: Mutex<HashMap<[u8; 8], PendingPairing>>,
@@ -88,6 +91,26 @@ impl Ble {
             trust,
             events,
             runtime,
+            gatt: Mutex::new(None),
+            links: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// A `Ble` with no trust store or event channel, for tests that only look
+    /// at link bookkeeping.
+    #[cfg(test)]
+    fn bare(dir: &std::path::Path) -> Arc<Self> {
+        Arc::new(Self {
+            identity: Arc::new(
+                Identity::load_or_create(dir.join("identity.json")).expect("identity"),
+            ),
+            profile: HelloProfile::detect("test"),
+            trust: Arc::new(SqliteTrustStore::open(dir.join("trust.db")).expect("trust store")),
+            events: mpsc::channel(1).0,
+            runtime: tokio::runtime::Handle::current(),
+            gatt: Mutex::new(None),
             links: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
@@ -105,10 +128,19 @@ impl Ble {
         att_mtu: usize,
     ) {
         let notification = Notification { channel, value };
+        // The first write tells us which server runs the link; later
+        // disconnects go through it.
+        *self.gatt.lock().unwrap_or_else(|p| p.into_inner()) = Some(gatt.clone());
         let mut links = self.links.lock().unwrap_or_else(|p| p.into_inner());
         let Some(link) = links.get(peer) else {
             let (tx, rx) = mpsc::unbounded_channel();
-            links.insert(peer.to_string(), Link { tx: tx.clone() });
+            links.insert(
+                peer.to_string(),
+                Link {
+                    tx: tx.clone(),
+                    peer: None,
+                },
+            );
             // Always fragment for the default ATT MTU. Android rejects a
             // notification above its current MTU and the callback that reports
             // a larger one races the first write.
@@ -135,7 +167,16 @@ impl Ble {
     /// Drops every link and session; the session tasks end once the channels
     /// close.
     pub(crate) fn close(&self) {
-        self.links.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        let links: Vec<String> = self
+            .links
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for link in links {
+            self.end_link(&link);
+        }
         self.sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -148,6 +189,22 @@ impl Ble {
 
     /// The central disconnected; the session task ends once the link closes.
     pub(crate) fn disconnected(&self, peer: &str) {
+        let owner = {
+            let links = self.links.lock().unwrap_or_else(|p| p.into_inner());
+            links.get(peer).and_then(|link| link.peer)
+        };
+        let live = owner.filter(|peer_id| {
+            self.sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(peer_id)
+                .is_some_and(|tx| !tx.is_closed())
+        });
+        // A desktop can hold two GATT connections at once; only the one that
+        // carries the session matters, so a stale close must not tear it down.
+        if live.is_some() {
+            return;
+        }
         let _ = self
             .links
             .lock()
@@ -175,177 +232,197 @@ impl Ble {
 
     /// Responder side: the desktop announced itself and opens the handshake.
     async fn run_peer(self: Arc<Self>, link_addr: String, mut link: BleLink<BleIo>) {
-        // The initiator announces itself so we can pick `KK` for a trusted
-        // desktop and `XX` for anything else.
-        let initiator = match SessionCore::read_announce(&mut link).await {
-            Ok(id) => id,
-            Err(error) => {
-                let _ = self
-                    .events
-                    .send(LanEvent::Failure(format!("BLE announce missing: {error}")))
-                    .await;
-                self.links
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&link_addr);
-                return;
+        'link: {
+            // The initiator announces itself so we can pick `KK` for a trusted
+            // desktop and `XX` for anything else.
+            let initiator = match SessionCore::read_announce(&mut link).await {
+                Ok(id) => id,
+                Err(error) => {
+                    let _ = self
+                        .events
+                        .send(LanEvent::Failure(format!("BLE announce missing: {error}")))
+                        .await;
+                    self.links
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&link_addr);
+                    break 'link;
+                }
+            };
+            let trusted = self.trust.get(&initiator).ok().flatten();
+            let stream: Box<dyn ByteStream> = Box::new(link);
+            if let Some(peer) = trusted {
+                match SessionCore::reconnect_responder(
+                    stream,
+                    &self.identity,
+                    xtrans_proto::consts::transport::BLE,
+                    initiator,
+                    &peer.x25519,
+                )
+                .await
+                {
+                    Ok(mut core) => {
+                        if let Err(error) = core.exchange_hello(&self.identity, &self.profile).await
+                        {
+                            let _ = self
+                                .events
+                                .send(LanEvent::Failure(format!("BLE hello failed: {error}")))
+                                .await;
+                            break 'link;
+                        }
+                        self.attach(peer, link_addr.clone(), core);
+                        return;
+                    }
+                    Err(error) => {
+                        let _ = self
+                            .events
+                            .send(LanEvent::Failure(format!("BLE reconnect failed: {error}")))
+                            .await;
+                    }
+                }
+                break 'link;
             }
-        };
-        let trusted = self.trust.get(&initiator).ok().flatten();
-        let stream: Box<dyn ByteStream> = Box::new(link);
-        if let Some(peer) = trusted {
-            match SessionCore::reconnect_responder(
+            let (mut core, mut request) = match SessionCore::pair_responder(
                 stream,
                 &self.identity,
                 xtrans_proto::consts::transport::BLE,
                 initiator,
-                &peer.x25519,
+                Vec::new(),
             )
             .await
             {
-                Ok(mut core) => {
-                    if let Err(error) = core.exchange_hello(&self.identity, &self.profile).await {
-                        let _ = self
-                            .events
-                            .send(LanEvent::Failure(format!("BLE hello failed: {error}")))
-                            .await;
-                        return;
-                    }
-                    self.attach(peer, link_addr.clone(), core);
-                }
+                Ok(pairing) => pairing,
                 Err(error) => {
                     let _ = self
                         .events
-                        .send(LanEvent::Failure(format!("BLE reconnect failed: {error}")))
+                        .send(LanEvent::Failure(format!("BLE pairing failed: {error}")))
                         .await;
+                    break 'link;
                 }
-            }
-            return;
-        }
-        let (mut core, mut request) = match SessionCore::pair_responder(
-            stream,
-            &self.identity,
-            xtrans_proto::consts::transport::BLE,
-            initiator,
-            Vec::new(),
-        )
-        .await
-        {
-            Ok(pairing) => pairing,
-            Err(error) => {
+            };
+            // BLE carries no certificate in the handshake; it arrives signed,
+            // inside the channel, from the initiator first.
+            let learned = match core.receive_identity().await {
+                Ok(learned) => learned,
+                Err(error) => {
+                    let _ = self
+                        .events
+                        .send(LanEvent::Failure(format!("BLE identity failed: {error}")))
+                        .await;
+                    break 'link;
+                }
+            };
+            if learned != initiator {
                 let _ = self
                     .events
-                    .send(LanEvent::Failure(format!("BLE pairing failed: {error}")))
+                    .send(LanEvent::Failure(
+                        "BLE pairing failed: identity did not match the announce".into(),
+                    ))
                     .await;
-                return;
+                break 'link;
             }
-        };
-        // BLE carries no certificate in the handshake; it arrives signed,
-        // inside the channel, from the initiator first.
-        let learned = match core.receive_identity().await {
-            Ok(learned) => learned,
-            Err(error) => {
+            if let Err(error) = core.send_identity(&self.identity).await {
                 let _ = self
                     .events
                     .send(LanEvent::Failure(format!("BLE identity failed: {error}")))
                     .await;
-                return;
+                break 'link;
             }
-        };
-        if learned != initiator {
-            let _ = self
-                .events
-                .send(LanEvent::Failure(
-                    "BLE pairing failed: identity did not match the announce".into(),
-                ))
-                .await;
-            return;
-        }
-        if let Err(error) = core.send_identity(&self.identity).await {
-            let _ = self
-                .events
-                .send(LanEvent::Failure(format!("BLE identity failed: {error}")))
-                .await;
-            return;
-        }
-        request.peer_id = learned;
-        request.certificate_der = core.peer_certificate().to_vec();
-        // Nobody reads while the user compares the code, yet the desktop
-        // keeps the link busy and needs credits: keep pumping.
-        let (decision, mut decision_rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(learned, PendingPairing { decision });
-        if self
-            .events
-            .send(LanEvent::Pairing(request.clone()))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let accepted = loop {
-            tokio::select! {
-                decision = &mut decision_rx => break decision.unwrap_or(false),
-                _ = tokio::time::sleep(PUMP_INTERVAL) => {
-                    if core.pump().await.is_err() {
-                        let _ = self.events
-                            .send(LanEvent::Failure("BLE link closed while waiting for the pairing decision".into()))
-                            .await;
-                        return;
-                    }
-                }
-            }
-        };
-        if !accepted {
+            request.peer_id = learned;
+            request.certificate_der = core.peer_certificate().to_vec();
+            // Nobody reads while the user compares the code, yet the desktop
+            // keeps the link busy and needs credits: keep pumping.
+            let (decision, mut decision_rx) = oneshot::channel();
             self.pending
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .remove(&learned);
-            return;
-        }
-        let outcome = tokio::time::timeout(
-            PAIRING_TIMEOUT,
-            core.exchange_hello(&self.identity, &self.profile),
-        )
-        .await;
-        let detail = match outcome {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(format!("BLE hello failed: {error}")),
-            Err(_) => Some("BLE hello failed: timed out".to_string()),
-        };
-        if let Some(detail) = detail {
-            let _ = self.events.send(LanEvent::Failure(detail)).await;
-            return;
-        }
-        let hello = core.peer_hello().clone();
-        let ed25519 = match certificate_ed25519(&request.certificate_der) {
-            Ok(key) => key,
-            Err(error) => {
+                .insert(learned, PendingPairing { decision });
+            if self
+                .events
+                .send(LanEvent::Pairing(request.clone()))
+                .await
+                .is_err()
+            {
+                break 'link;
+            }
+            let accepted = loop {
+                tokio::select! {
+                    decision = &mut decision_rx => break decision.unwrap_or(false),
+                    _ = tokio::time::sleep(PUMP_INTERVAL) => {
+                        if core.pump().await.is_err() {
+                            let _ = self.events
+                                .send(LanEvent::Failure("BLE link closed while waiting for the pairing decision".into()))
+                                .await;
+                            break 'link;
+                        }
+                    }
+                }
+            };
+            if !accepted {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&learned);
+                break 'link;
+            }
+            let outcome = tokio::time::timeout(
+                PAIRING_TIMEOUT,
+                core.exchange_hello(&self.identity, &self.profile),
+            )
+            .await;
+            let detail = match outcome {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(format!("BLE hello failed: {error}")),
+                Err(_) => Some("BLE hello failed: timed out".to_string()),
+            };
+            if let Some(detail) = detail {
+                let _ = self.events.send(LanEvent::Failure(detail)).await;
+                break 'link;
+            }
+            let hello = core.peer_hello().clone();
+            let ed25519 = match certificate_ed25519(&request.certificate_der) {
+                Ok(key) => key,
+                Err(error) => {
+                    let _ = self
+                        .events
+                        .send(LanEvent::Failure(format!("unusable certificate: {error}")))
+                        .await;
+                    break 'link;
+                }
+            };
+            let trusted = TrustedPeer {
+                device_id: learned,
+                ed25519,
+                x25519: request.peer_x25519,
+                name: hello.name.clone(),
+                platform: hello.plat,
+                capabilities: hello.caps.bits(),
+            };
+            if let Err(error) = self.trust.put(&trusted) {
                 let _ = self
                     .events
-                    .send(LanEvent::Failure(format!("unusable certificate: {error}")))
+                    .send(LanEvent::Failure(format!("trust store failed: {error}")))
                     .await;
-                return;
+                break 'link;
             }
-        };
-        let trusted = TrustedPeer {
-            device_id: learned,
-            ed25519,
-            x25519: request.peer_x25519,
-            name: hello.name.clone(),
-            platform: hello.plat,
-            capabilities: hello.caps.bits(),
-        };
-        if let Err(error) = self.trust.put(&trusted) {
-            let _ = self
-                .events
-                .send(LanEvent::Failure(format!("trust store failed: {error}")))
-                .await;
+            self.attach(trusted, link_addr.clone(), core);
             return;
         }
-        self.attach(trusted, link_addr, core);
+        // Whatever ended the run, the GATT link goes down with it so the
+        // desktop starts the next attempt from a fresh connection.
+        self.end_link(&link_addr);
+    }
+
+    /// Drops the bookkeeping for `link` and disconnects it; the desktop
+    /// reconnects and the handshake starts over on a clean link.
+    fn end_link(&self, link: &str) {
+        self.links
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(link);
+        if let Some(gatt) = self.gatt.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            gatt.disconnect(link.to_string());
+        }
     }
 
     fn attach(self: &Arc<Self>, peer: TrustedPeer, link: String, mut core: SessionCore) {
@@ -357,47 +434,99 @@ impl Ble {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(peer_id, tx);
+        if let Some(entry) = self
+            .links
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&link)
+        {
+            entry.peer = Some(peer_id);
+        }
         let this = self.clone();
         self.runtime.spawn(async move {
-            let _ = events.send(LanEvent::Connected(peer)).await;
-            loop {
-                tokio::select! {
-                    frame = rx.recv() => {
-                        let Some(frame) = frame else { break };
-                        if core.send_message(frame.message_type, &frame.body).await.is_err() {
-                            break;
-                        }
-                    }
-                    inbound = core.respond_to_control() => match inbound {
-                        Ok(frame) => {
-                            let Ok(bytes) = frame.encode() else { break };
-                            if events.send(LanEvent::Frame(peer_hex.clone(), bytes)).await.is_err() {
+                let _ = events.send(LanEvent::Connected(peer)).await;
+                loop {
+                    tokio::select! {
+                        frame = rx.recv() => {
+                            let Some(frame) = frame else { break };
+                            if core.send_message(frame.message_type, &frame.body).await.is_err() {
                                 break;
                             }
                         }
-                        Err(_) => break,
-                    },
+                        inbound = core.respond_to_control() => match inbound {
+                            Ok(frame) => {
+                                let Ok(bytes) = frame.encode() else { break };
+                                if events.send(LanEvent::Frame(peer_hex.clone(), bytes)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        },
+                    }
                 }
-            }
-            let _ = events.send(LanEvent::Offline(peer_id)).await;
-            this.end_session(&peer_id, &link);
-        });
+                let _ = events.send(LanEvent::Offline(peer_id)).await;
+                this.end_session(&peer_id);
+                this.end_link(&link);
+            });
     }
 
-    /// Drops the session and link bookkeeping for `peer` so a fresh connection
-    /// starts from a clean link instead of the dead one.
-    fn end_session(&self, peer_id: &[u8; 8], link: &str) {
+    /// Forgets the frame sender of `peer`; the next session starts clean.
+    fn end_session(&self, peer_id: &[u8; 8]) {
         self.sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(peer_id);
-        self.links
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(link);
     }
 }
 
 fn hex_of(id: [u8; 8]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A link is only torn down by a disconnect when no session rides on it.
+    #[tokio::test]
+    async fn a_stale_disconnect_keeps_the_live_link() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ble = Ble::bare(dir.path());
+        let (link_tx, _link_rx) = mpsc::unbounded_channel();
+        ble.links.lock().unwrap().insert(
+            "AA:BB".to_string(),
+            Link {
+                tx: link_tx,
+                peer: Some([7; 8]),
+            },
+        );
+        let (session_tx, _session_rx) = mpsc::channel(4);
+        ble.sessions.lock().unwrap().insert([7; 8], session_tx);
+
+        ble.disconnected("AA:BB");
+        assert_eq!(ble.links.lock().unwrap().len(), 1, "live link survives");
+
+        // The session ends, so the same event now owns the link.
+        ble.sessions.lock().unwrap().clear();
+        ble.disconnected("AA:BB");
+        assert!(ble.links.lock().unwrap().is_empty());
+    }
+
+    /// A link that never carried a session goes away with its connection.
+    #[tokio::test]
+    async fn a_disconnect_without_a_session_drops_the_link() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ble = Ble::bare(dir.path());
+        let (link_tx, _link_rx) = mpsc::unbounded_channel();
+        ble.links.lock().unwrap().insert(
+            "CC:DD".to_string(),
+            Link {
+                tx: link_tx,
+                peer: None,
+            },
+        );
+
+        ble.disconnected("CC:DD");
+        assert!(ble.links.lock().unwrap().is_empty());
+    }
 }

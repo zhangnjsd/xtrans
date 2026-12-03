@@ -58,7 +58,11 @@ class AndroidPlatformNsd(context: Context) : PlatformNsd {
                     override fun onResolveFailed(info: NsdServiceInfo, code: Int) { Log.w(TAG, "resolve failed for ${info.serviceName}: $code") }
                     override fun onServiceResolved(info: NsdServiceInfo) {
                         Log.i(TAG, "resolved ${info.serviceName} host=${info.host?.hostAddress} port=${info.port} txt=${info.attributes.keys}")
+                        // A daemon answers on IPv4 and on a link-local IPv6
+                        // address; only the IPv4 one dials, and a record that
+                        // arrives for the same device twice is skipped.
                         val address = info.host?.hostAddress ?: return
+                        if (address.contains(':')) return
                         val attributes = info.attributes.mapValues { (_, bytes) -> String(bytes ?: ByteArray(0), StandardCharsets.UTF_8) }
                         val id = attributes["id"] ?: return
                         val name = attributes["name"] ?: info.serviceName

@@ -142,6 +142,26 @@ impl BleCentral {
     pub async fn peripherals(&self) -> Result<Vec<Peripheral>> {
         Ok(self.adapter.peripherals().await?)
     }
+
+    /// Disconnects every connected peripheral that runs the xtrans service.
+    /// A process that exits without closing its links leaves them up in
+    /// BlueZ; the peer still runs the old session and would read a new
+    /// handshake as garbage.
+    pub async fn disconnect_stale(&self) -> Result<usize> {
+        let mut dropped = 0;
+        for peripheral in self.adapter.peripherals().await? {
+            if peripheral.is_connected().await?
+                && peripheral
+                    .services()
+                    .iter()
+                    .any(|service| service.uuid == service_uuid())
+            {
+                let _ = peripheral.disconnect().await;
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
+    }
 }
 
 pub struct GattIo {

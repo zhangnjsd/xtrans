@@ -6,7 +6,8 @@
 //! through an mpsc inbox and hears back through [`NetEvent`].
 
 use std::{
-    collections::HashMap, future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration,
+    collections::HashMap, future::Future, net::SocketAddr, path::PathBuf, pin::Pin, sync::Arc,
+    time::Duration,
 };
 
 use tokio::sync::{mpsc, oneshot};
@@ -32,6 +33,8 @@ use xtrans_public::RelayClient;
 
 const KEEPALIVE: Duration = Duration::from_secs(15);
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a trusted peer without a LAN session is redialed.
+const REDIAL_INTERVAL: Duration = Duration::from_secs(20);
 
 pub(crate) type Result<T, E = xtrans_lan::Error> = std::result::Result<T, E>;
 /// A data stream whose write side can be ended, so a reader waiting for chunks
@@ -145,16 +148,40 @@ pub(crate) trait PendingPair: Send {
     /// Link name for the offline event when the pairing fails or is declined.
     fn transport(&self) -> &'static str;
     fn close(self: Box<Self>);
+    /// When the request started; stale requests are dropped after the pairing window.
+    fn started_at(&self) -> std::time::Instant;
     /// Runs the HELLO exchange after confirmation and persists trust.
     fn complete(self: Box<Self>, ctx: Ctx, profile: HelloProfile) -> PairingFuture;
 }
 
+/// Drops requests nobody answered, so a missed dialog does not block the peer forever.
+pub(crate) fn prune_pending(ctx: &Ctx, max_age: std::time::Duration) {
+    let stale: Vec<Box<dyn PendingPair>> = {
+        let mut pending = ctx.pending_pairings.lock().unwrap();
+        let ids: Vec<[u8; 8]> = pending
+            .iter()
+            .filter(|(_, pair)| pair.started_at().elapsed() > max_age)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.iter().filter_map(|id| pending.remove(id)).collect()
+    };
+    for pair in stale {
+        tracing::debug!(peer = %display_id(pair.request().peer_id), "pairing request expired");
+        pair.close();
+    }
+}
+
 struct PendingPairing {
+    started_at: std::time::Instant,
     session: Session,
     request: PairingRequest,
 }
 
 impl PendingPair for PendingPairing {
+    fn started_at(&self) -> std::time::Instant {
+        self.started_at
+    }
+
     fn request(&self) -> &PairingRequest {
         &self.request
     }
@@ -177,7 +204,9 @@ impl PendingPair for PendingPairing {
         profile: HelloProfile,
     ) -> Pin<Box<dyn Future<Output = Result<Box<dyn PeerSession>>> + Send>> {
         Box::pin(async move {
-            let Self { session, request } = *self;
+            let Self {
+                session, request, ..
+            } = *self;
             let mut session = session;
             session
                 .complete_pairing_as(&ctx.identity, true, &profile)
@@ -208,6 +237,8 @@ pub(crate) struct Ctx {
     pub(crate) events: mpsc::Sender<NetEvent>,
     /// Shared desktop clipboard so inbound items land on the local machine.
     pub(crate) clipboard: Option<Arc<tokio::sync::Mutex<xtrans_clip::DesktopClipboard>>>,
+    /// Peers whose pairing was accepted and whose HELLO is still running.
+    pub(crate) pairing_now: Arc<std::sync::Mutex<std::collections::HashSet<[u8; 8]>>>,
     /// The relay hub, present only while a relay URL is configured.
     pub(crate) relay: Arc<std::sync::RwLock<Option<RunningRelay>>>,
     /// Transport selection with the user's lock and hysteresis.
@@ -236,6 +267,8 @@ pub(crate) struct Ctx {
     /// Transfers in progress, by peer. Both ends keep their state here so a
     /// session over a better link can take a transfer over (PROTOCOL 8.4).
     pub(crate) transfers: Arc<std::sync::Mutex<HashMap<[u8; 8], ActiveTransfer>>>,
+    /// Last LAN address of each trusted peer, for reconnects after a session drops.
+    pub(crate) lan_addresses: Arc<std::sync::Mutex<HashMap<[u8; 8], SocketAddr>>>,
 }
 
 /// A session's hold on the peer's outbound transfer; the shared table names
@@ -360,6 +393,7 @@ pub async fn run(
         router: Arc::new(std::sync::Mutex::new(router)),
         device_name: config.device_name.clone(),
         pending_pairings: Arc::default(),
+        pairing_now: Arc::default(),
         pending_rendezvous: Arc::default(),
         stun_servers: config.stun_servers.clone(),
         p2p_pending: Arc::default(),
@@ -367,6 +401,7 @@ pub async fn run(
         inboxes: Arc::default(),
         offer_transports: Arc::default(),
         transfers: Arc::default(),
+        lan_addresses: Arc::default(),
         clipboard: config.clipboard,
     };
     let mut shutdown = shutdown;
@@ -377,9 +412,34 @@ pub async fn run(
     if let Some(url) = initial_relay {
         start_relay(&ctx, &inboxes, &url).await;
     }
+    let mut redial = tokio::time::interval(REDIAL_INTERVAL);
+    redial.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    redial.tick().await;
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
+            _ = redial.tick() => {
+                let due: Vec<(xtrans_lan::TrustedPeer, SocketAddr)> = ctx
+                    .lan_addresses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(id, _)| !has_transport(&inboxes, **id, xtrans_routing::Transport::Lan))
+                    .filter(|(id, _)| xtrans_lan::TrustStore::get(&ctx.trust, id).ok().flatten().is_some())
+                    .filter_map(|(id, address)| {
+                        xtrans_lan::TrustStore::get(&ctx.trust, id).ok().flatten().map(|peer| (peer, *address))
+                    })
+                    .collect();
+                for (peer, address) in due {
+                    match service.reconnect_as(peer.device_id, address, &profile).await {
+                        Ok(session) => {
+                            tracing::debug!(peer = %display_id(peer.device_id), %address, "LAN session redialed");
+                            spawn_peer(&ctx, &inboxes, session);
+                        }
+                        Err(error) => tracing::debug!(%error, "redial failed; will retry"),
+                    }
+                }
+            }
             peer = discovery.next_peer(local_id) => {
                 let Some(peer) = peer else { continue };
                 if peer.device_id == local_id
@@ -398,6 +458,7 @@ pub async fn run(
                     );
                     continue;
                 }
+                ctx.lan_addresses.lock().unwrap().insert(peer.device_id, address);
                 match service.reconnect_as(peer.device_id, address, &profile).await {
                     Ok(session) => spawn_peer(&ctx, &inboxes, session),
                     Err(error) => tracing::debug!(%error, "reconnect failed; the peer may initiate instead"),
@@ -409,7 +470,11 @@ pub async fn run(
                 match service.accept_connection(incoming, &profile).await {
                     Ok(Incoming::Trusted(session)) => spawn_peer(&ctx, &inboxes, session),
                     Ok(Incoming::Untrusted(session, request)) => {
-                        begin_pairing(&ctx, Box::new(PendingPairing { session, request }));
+                        begin_pairing(&ctx, Box::new(PendingPairing {
+                            started_at: std::time::Instant::now(),
+                            session,
+                            request,
+                        }));
                     }
                     // A trusted device that lost its trust store dials with
                     // XX, which fails our KK answer. Pair again from this side:
@@ -418,7 +483,11 @@ pub async fn run(
                         tracing::info!(%remote, "trusted peer no longer holds our keys; pairing again");
                         match service.pair_with(remote).await {
                             Ok((session, request)) => {
-                                begin_pairing(&ctx, Box::new(PendingPairing { session, request }))
+                                begin_pairing(&ctx, Box::new(PendingPairing {
+                            started_at: std::time::Instant::now(),
+                            session,
+                            request,
+                        }))
                             }
                             Err(error) => tracing::debug!(%error, "re-pairing failed"),
                         }
@@ -458,6 +527,7 @@ pub async fn run(
                             tracing::warn!(peer = %display_id(peer_id), "pairing decision for an unknown request");
                             continue;
                         };
+                        ctx.pairing_now.lock().unwrap().insert(peer_id);
                         let ctx = ctx.clone();
                         tokio::spawn(finish_pairing(ctx, pending, accept, inboxes.clone()));
                     }
@@ -469,7 +539,11 @@ pub async fn run(
                                 continue;
                             }
                         };
-                        begin_pairing(&ctx, Box::new(PendingPairing { session, request }));
+                        begin_pairing(&ctx, Box::new(PendingPairing {
+                            started_at: std::time::Instant::now(),
+                            session,
+                            request,
+                        }));
                     }
                     Command::Connect { addr, peer_id } => {
                         // Discovery may have reconnected this peer a moment earlier; a
@@ -498,7 +572,11 @@ pub async fn run(
                                         continue;
                                     }
                                 };
-                                begin_pairing(&ctx, Box::new(PendingPairing { session, request }));
+                                begin_pairing(&ctx, Box::new(PendingPairing {
+                            started_at: std::time::Instant::now(),
+                            session,
+                            request,
+                        }));
                             }
                         }
                     }
@@ -597,19 +675,25 @@ pub(crate) struct Outbound {
 /// Completes the handshake after the user's decision and persists trust on accept.
 async fn finish_pairing(ctx: Ctx, pending: Box<dyn PendingPair>, accept: bool, inboxes: Inbox) {
     let (id, transport) = (pending.request().peer_id, pending.transport());
-    if !accept {
+    let completed = if !accept {
         pending.close();
+        false
     } else {
         let profile = HelloProfile::detect(&ctx.device_name);
         match pending.complete(ctx.clone(), profile).await {
             Ok(session) => {
                 spawn_peer(&ctx, &inboxes, session);
-                return;
+                true
             }
             Err(error) => {
-                tracing::warn!(%error, peer = %display_id(id), %transport, "pairing failed")
+                tracing::warn!(%error, peer = %display_id(id), %transport, "pairing failed");
+                false
             }
         }
+    };
+    ctx.pairing_now.lock().unwrap().remove(&id);
+    if completed {
+        return;
     }
     let _ = ctx
         .events

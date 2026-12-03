@@ -8,7 +8,7 @@ edition = "2024"
 license = "AGPL-3.0"
 
 [workspace.dependencies]
-arboard = "3.7.0"
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 bitflags = { version = "2.13.2", features = ["serde"] }
 blake3 = "1.8.9"
 ciborium = "0.2.2"

@@ -120,6 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open(data_dir.join("xtrans.db"))?;
     if cli.print_id {
         println!("{}", identity.display_id());
+        println!("{}", hex(&identity.device_id()));
         return Ok(());
     }
     let mut config: Config = confy::load_path(data_dir.join("config.toml"))?;

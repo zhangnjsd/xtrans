@@ -58,6 +58,11 @@ fun XtransScreen(runtime: XtransRuntime, startSync: () -> Unit, batterySettings:
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permissionsGranted = PermissionSupport.hasRequiredPermissions(context) }
     var clipboardEnabled by remember { mutableStateOf(false) }
     var autoReceive by remember { mutableStateOf(true) }
+    // The engine only learns about the switch when it changes, so its own
+    // default would otherwise disagree with what the screen shows.
+    LaunchedEffect(Unit) {
+        runCatching { runtime.setAutoReceive(autoReceive) }
+    }
     // The peer chosen for the next picked file; null keeps the offer until a target is chosen.
     var selectedPeer by remember { mutableStateOf<String?>(null) }
     var acceptedOffers by remember { mutableStateOf(setOf<ULong>()) }

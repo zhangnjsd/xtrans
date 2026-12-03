@@ -14,7 +14,7 @@ confy.workspace = true
 directories.workspace = true
 serde.workspace = true
 tokio.workspace = true
-toml = "1.2.3"
+toml = "1.2.3+spec-1.1.0"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ksni = { version = "0.3.8", features = ["tokio"] }

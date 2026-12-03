@@ -5,7 +5,7 @@
 //! the link as initiator. Peers then behave exactly like LAN peers: they share
 //! the inbox table and the peer task from [`crate::net`].
 
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 use btleplug::api::Peripheral as _;
@@ -42,6 +42,19 @@ pub(crate) async fn run(
             return;
         }
     };
+    // A previous daemon process may have left an LE link up: BlueZ keeps it
+    // after the process exits, and the phone still runs the old session on
+    // it. Drop it so the first handshake starts from a clean link.
+    match central.disconnect_stale().await {
+        Ok(dropped) if dropped > 0 => {
+            tracing::debug!(dropped, "disconnected BLE links left by a previous run");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::debug!(%error, "stale BLE link sweep failed"),
+    }
+    // A peer that is already connected still advertises, and every scan would
+    // otherwise redo service discovery and subscriptions on the live link.
+    let mut known: HashMap<String, [u8; 8]> = HashMap::new();
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
@@ -54,12 +67,23 @@ pub(crate) async fn run(
                 continue;
             }
         };
+        known.retain(|_, peer| {
+            net::has_transport(&inboxes, *peer, xtrans_routing::Transport::Ble)
+                || ctx.pending_pairings.lock().unwrap().contains_key(peer)
+                || ctx.pairing_now.lock().unwrap().contains(peer)
+        });
         for device in devices {
             if shutdown.has_changed().unwrap_or(true) {
                 return;
             }
-            if let Err(error) = connect_device(&ctx, &inboxes, &central, &device.id).await {
-                tracing::debug!(device = %device.id, %error, "BLE connect failed");
+            if known.contains_key(&device.id) {
+                continue;
+            }
+            match connect_device(&ctx, &inboxes, &central, &device.id).await {
+                Ok(peer) => {
+                    known.insert(device.id.clone(), peer);
+                }
+                Err(error) => tracing::debug!(device = %device.id, %error, "BLE connect failed"),
             }
         }
     }
@@ -70,7 +94,9 @@ async fn connect_device(
     inboxes: &Inbox,
     central: &BleCentral,
     device_id: &str,
-) -> Result<(), Error> {
+) -> Result<[u8; 8], Error> {
+    // A request nobody answered must not block this peer forever.
+    net::prune_pending(ctx, PAIRING_TIMEOUT);
     let peripheral = central
         .peripherals()
         .await?
@@ -81,8 +107,14 @@ async fn connect_device(
     let peer_id = info.dev_id;
     if net::has_transport(inboxes, peer_id, xtrans_routing::Transport::Ble)
         || ctx.pending_pairings.lock().unwrap().contains_key(&peer_id)
+        || ctx.pairing_now.lock().unwrap().contains(&peer_id)
     {
-        return Ok(());
+        // The extra connection only exists to read the device id; dropping it
+        // keeps BlueZ from holding a second link the phone cannot tell apart
+        // from the live one.
+        let mut link = link;
+        let _ = xtrans_link_ble::SessionLink::close(&mut link).await;
+        return Ok(peer_id);
     }
     let mut link = link;
     // The phone cannot tell which desktop connected until the handshake
@@ -130,11 +162,12 @@ async fn connect_device(
             net::begin_pairing(ctx, Box::new(PendingBlePairing::new(core, request)));
         }
     }
-    Ok(())
+    Ok(peer_id)
 }
 
 /// A finished BLE `XX` handshake waiting for the user's SAS decision.
 struct PendingBlePairing {
+    started_at: std::time::Instant,
     session: BleSession,
     request: PairingRequest,
     pump: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>,
@@ -153,7 +186,8 @@ impl PendingBlePairing {
                 tokio::select! {
                     _ = stopped.changed() => break,
                     _ = tokio::time::sleep(PUMP_INTERVAL) => {
-                        if core.lock().await.pump().await.is_err() {
+                        if let Err(error) = core.lock().await.pump().await {
+                            tracing::debug!(%error, "BLE credit pump stopped");
                             break;
                         }
                     }
@@ -161,6 +195,7 @@ impl PendingBlePairing {
             }
         });
         Self {
+            started_at: std::time::Instant::now(),
             session,
             request,
             pump: Some((stop, pump)),
@@ -176,6 +211,10 @@ impl PendingBlePairing {
 }
 
 impl net::PendingPair for PendingBlePairing {
+    fn started_at(&self) -> std::time::Instant {
+        self.started_at
+    }
+
     fn request(&self) -> &PairingRequest {
         &self.request
     }

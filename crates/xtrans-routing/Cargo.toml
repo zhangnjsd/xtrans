@@ -7,7 +7,7 @@ rust-version = "1.85"
 description = "Transport selection and link migration for xtrans"
 
 [dependencies]
-futures = "0.3.31"
+futures = "0.3.34"
 serde.workspace = true
 thiserror.workspace = true
 

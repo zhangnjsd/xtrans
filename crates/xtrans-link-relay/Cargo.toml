@@ -12,7 +12,7 @@ xtrans-public = { path = "../xtrans-public" }
 xtrans-proto = { path = "../xtrans-proto" }
 
 [dev-dependencies]
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 axum = { version = "0.8.9", features = ["ws"] }
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
