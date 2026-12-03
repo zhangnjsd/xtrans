@@ -96,7 +96,7 @@ async fn upload(
         .unwrap_or("1")
         .parse::<u8>()
         .map_err(|_| Error::BadRequest("invalid kind".into()))?;
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let expires_at = now
         .checked_add(ttl as i64)
         .ok_or_else(|| Error::BadRequest("invalid TTL".into()))?;
@@ -169,7 +169,7 @@ async fn download(
         return Err(Error::NotFound);
     }
     let record = state.db.blob(&id)?.ok_or(Error::NotFound)?;
-    if record.expires_at <= chrono::Utc::now().timestamp() {
+    if record.expires_at <= jiff::Timestamp::now().as_second() {
         let _ = tokio::fs::remove_file(state.blob_path(&id)).await;
         state.db.delete_blob(&id)?;
         return Err(Error::Expired);
@@ -221,7 +221,7 @@ async fn quota(
     };
     let (used, limit) = state.db.quota(
         &subject,
-        chrono::Utc::now().timestamp(),
+        jiff::Timestamp::now().as_second(),
         state.config.daily_quota,
     )?;
     Ok(Json(QuotaResponse {
@@ -255,7 +255,7 @@ async fn mailbox_socket(state: AppState, device: String, mut socket: WebSocket) 
     let mut receiver = state.subscribe(device.clone());
     let pending = state
         .db
-        .pending(&device, chrono::Utc::now().timestamp())
+        .pending(&device, jiff::Timestamp::now().as_second())
         .unwrap_or_default();
     for item in pending {
         if send_notification(&mut socket, &item).await.is_err() {
@@ -321,7 +321,8 @@ async fn rendezvous_create(
     {
         return Err(Error::BadRequest("invalid Crockford pairing code".into()));
     }
-    let (role, slot) = state.rendezvous_create(code, id(), chrono::Utc::now().timestamp() + 300)?;
+    let (role, slot) =
+        state.rendezvous_create(code, id(), jiff::Timestamp::now().as_second() + 300)?;
     Ok((StatusCode::CREATED, Json(RendezvousResponse { role, slot })))
 }
 
@@ -358,7 +359,7 @@ async fn rendezvous_get(
 pub async fn cleanup_loop(state: AppState) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
-        if let Ok(ids) = state.db.cleanup(chrono::Utc::now().timestamp()) {
+        if let Ok(ids) = state.db.cleanup(jiff::Timestamp::now().as_second()) {
             for id in ids {
                 let _ = tokio::fs::remove_file(state.blob_path(&id)).await;
             }

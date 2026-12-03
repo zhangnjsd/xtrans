@@ -71,7 +71,7 @@ impl AppState {
             std::fs::create_dir_all(parent)?;
         }
         let db = Database::open(&config.database_path)?;
-        db.cleanup(chrono::Utc::now().timestamp())?;
+        db.cleanup(jiff::Timestamp::now().as_second())?;
         Ok(Self {
             auth: TokenAuth::new(config.auth_required),
             config: Arc::new(config),
@@ -118,7 +118,7 @@ impl AppState {
         let mut inner = self.inner.lock().expect("state mutex");
         inner
             .slots
-            .retain(|_, r| r.expires_at > chrono::Utc::now().timestamp());
+            .retain(|_, r| r.expires_at > jiff::Timestamp::now().as_second());
         if let Some(existing) = inner.codes.get(&code).cloned()
             && let Some(r) = inner.slots.get_mut(&existing)
             && !r.joined
@@ -144,7 +144,7 @@ impl AppState {
     pub fn rendezvous_put(&self, slot: &str, bytes: Vec<u8>) -> Result<(), crate::Error> {
         let mut inner = self.inner.lock().expect("state mutex");
         let r = inner.slots.get_mut(slot).ok_or(crate::Error::NotFound)?;
-        if r.expires_at <= chrono::Utc::now().timestamp() {
+        if r.expires_at <= jiff::Timestamp::now().as_second() {
             return Err(crate::Error::Expired);
         }
         if r.messages.len() >= r.max_messages {
@@ -166,7 +166,7 @@ impl AppState {
     ) -> Result<(Vec<Vec<u8>>, usize), crate::Error> {
         let inner = self.inner.lock().expect("state mutex");
         let r = inner.slots.get(slot).ok_or(crate::Error::NotFound)?;
-        if r.expires_at <= chrono::Utc::now().timestamp() {
+        if r.expires_at <= jiff::Timestamp::now().as_second() {
             return Err(crate::Error::Expired);
         }
         if since > r.messages.len() {

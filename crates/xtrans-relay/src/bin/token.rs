@@ -28,7 +28,7 @@ fn main() {
         }
     };
     let hash = xtrans_relay::TokenAuth::hash(&token);
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     if let Err(error) = db.register_token(&hash, &args.device, now) {
         eprintln!("cannot register the token: {error}");
         std::process::exit(1);
