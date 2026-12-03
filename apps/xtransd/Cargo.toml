@@ -24,6 +24,7 @@ xtrans-engine = { path = "../../crates/xtrans-engine" }
 xtrans-clip = { path = "../../crates/xtrans-clip" }
 rand = "0.10.4"
 if-addrs = "0.15.0"
+image = { version = "0.25.10", features = ["png"] }
 notify-rust.workspace = true
 xtrans-lan = { path = "../../crates/xtrans-lan" }
 btleplug = "0.13.5"

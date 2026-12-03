@@ -64,8 +64,17 @@ impl Tray for XtransTray {
     fn title(&self) -> String {
         "xtrans".into()
     }
-    fn icon_name(&self) -> String {
-        "network-transmit-receive".into()
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        let icon = include_bytes!("../../../assets/icon.png");
+        let pixmap = image::load_from_memory(icon)
+            .expect("failed to load icon")
+            .to_rgba8();
+        let (width, height) = pixmap.dimensions();
+        vec![ksni::Icon {
+            width: width as i32,
+            height: height as i32,
+            data: pixmap.into_raw(),
+        }]
     }
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
