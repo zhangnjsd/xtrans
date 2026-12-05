@@ -175,6 +175,7 @@ pub struct SessionCore {
     /// Hash of the Noise handshake, bound into `IDENTITY` signatures.
     handshake_hash: Vec<u8>,
     peer_hello: Hello,
+    max_frame: usize,
     sent_messages: u64,
     received_messages: u64,
     sent_bytes: u64,
@@ -206,6 +207,7 @@ impl SessionCore {
             peer_certificate,
             handshake_hash,
             peer_hello: empty_hello(peer_id),
+            max_frame: MAX_FRAME_LAN,
             sent_messages: 0,
             received_messages: 0,
             sent_bytes: 0,
@@ -236,6 +238,7 @@ impl SessionCore {
             hash,
             identity,
             false,
+            transport_tag,
             remote_id,
             peer_certificate,
         )
@@ -264,17 +267,20 @@ impl SessionCore {
             hash,
             identity,
             true,
+            transport_tag,
             remote_id,
             peer_certificate,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_pairing(
         stream: Box<dyn ByteStream>,
         transport: TransportState,
         hash: Vec<u8>,
         identity: &Identity,
         responder: bool,
+        transport_tag: u8,
         remote_id: [u8; 8],
         peer_certificate: Vec<u8>,
     ) -> Result<(Self, PairingRequest)> {
@@ -285,8 +291,11 @@ impl SessionCore {
             (*identity.x25519_public().as_bytes(), peer_x25519)
         };
         let sas = short_auth_string(&hash, &initiator_x, &responder_x);
+        let mut core =
+            Self::with_handshake_hash(stream, transport, remote_id, peer_certificate.clone(), hash);
+        core.max_frame = transport_max_frame(transport_tag);
         Ok((
-            Self::with_handshake_hash(stream, transport, remote_id, peer_certificate.clone(), hash),
+            core,
             PairingRequest {
                 peer_id: remote_id,
                 sas,
@@ -313,7 +322,9 @@ impl SessionCore {
             Some(peer_x25519),
         )
         .await?;
-        Ok(Self::new(stream, transport, peer_id, Vec::new()))
+        let mut core = Self::new(stream, transport, peer_id, Vec::new());
+        core.max_frame = transport_max_frame(transport_tag);
+        Ok(core)
     }
 
     /// Runs the Noise `KK` handshake as responder against a trusted peer.
@@ -333,7 +344,9 @@ impl SessionCore {
             Some(peer_x25519),
         )
         .await?;
-        Ok(Self::new(stream, transport, peer_id, Vec::new()))
+        let mut core = Self::new(stream, transport, peer_id, Vec::new());
+        core.max_frame = transport_max_frame(transport_tag);
+        Ok(core)
     }
 
     /// Sends the initiator's device id as one plaintext message before the
@@ -472,13 +485,14 @@ impl SessionCore {
         profile: &HelloProfile,
     ) -> Result<()> {
         let nonce: [u8; 16] = rand::random();
+        let local_max_frame = self.max_frame;
         let hello = Hello {
             ver: PROTOCOL_VERSION,
             dev_id: identity.device_id(),
             name: profile.name.clone(),
             plat: profile.platform,
             caps: profile.caps,
-            max_frame: MAX_FRAME_LAN as u32,
+            max_frame: local_max_frame as u32,
             nonce,
             want: None,
         };
@@ -490,13 +504,15 @@ impl SessionCore {
                 Hello::TYPE => {
                     let response: Hello = msg::decode(&frame.body)?;
                     validate_hello(&response, self.peer_id)?;
+                    let negotiated = local_max_frame.min(response.max_frame.max(1) as usize);
+                    self.max_frame = negotiated;
                     let ack = HelloAck {
-                        ver: PROTOCOL_VERSION,
+                        ver: PROTOCOL_VERSION.min(response.ver),
                         dev_id: identity.device_id(),
                         name: profile.name.clone(),
                         plat: profile.platform,
                         caps: response.caps & profile.caps,
-                        max_frame: MAX_FRAME_LAN as u32,
+                        max_frame: negotiated as u32,
                         nonce: rand::random(),
                         echo_nonce: response.nonce,
                     };
@@ -507,8 +523,8 @@ impl SessionCore {
                 }
                 HelloAck::TYPE => {
                     let ack: HelloAck = msg::decode(&frame.body)?;
-                    if ack.echo_nonce != nonce {
-                        return Err(SessionError::InvalidWire("HELLO_ACK nonce mismatch"));
+                    if ack.echo_nonce != nonce || !compatible_version(ack.ver) {
+                        return Err(SessionError::InvalidWire("HELLO_ACK mismatch"));
                     }
                 }
                 other => return Err(SessionError::UnexpectedMessage(other)),
@@ -519,6 +535,13 @@ impl SessionCore {
             if frame.message_type == HelloAck::TYPE {
                 let ack: HelloAck = msg::decode(&frame.body)?;
                 if ack.echo_nonce == nonce && ack.dev_id == response.dev_id {
+                    if !compatible_version(ack.ver)
+                        || ack.caps != response.caps & profile.caps
+                        || ack.max_frame == 0
+                    {
+                        return Err(SessionError::InvalidWire("HELLO_ACK mismatch"));
+                    }
+                    self.max_frame = self.max_frame.min(ack.max_frame as usize);
                     return Ok(());
                 }
             }
@@ -526,9 +549,9 @@ impl SessionCore {
     }
 
     pub async fn send_message(&mut self, message_type: u8, body: &[u8]) -> Result<()> {
-        if body.len() > MAX_FRAME_LAN {
+        if body.len() + 5 > self.max_frame {
             return Err(SessionError::Protocol(
-                xtrans_proto::error::ProtocolError::FrameTooLarge(body.len()),
+                xtrans_proto::error::ProtocolError::FrameTooLarge(body.len() + 5),
             ));
         }
         let frame = Frame::new(message_type, body.to_vec()).encode()?;
@@ -562,13 +585,13 @@ impl SessionCore {
                 return Err(SessionError::NoiseProtocol("invalid chunk".into()));
             }
             frame.extend_from_slice(&payload[CHUNK_HEADER..]);
-            if frame.len() > MAX_FRAME_LAN + 5 {
+            if frame.len() > self.max_frame + 5 {
                 return Err(SessionError::Protocol(
                     xtrans_proto::error::ProtocolError::FrameTooLarge(frame.len()),
                 ));
             }
             if payload[2] == 1 {
-                return Frame::decode(&frame, MAX_FRAME_LAN).map_err(Into::into);
+                return Frame::decode(&frame, self.max_frame).map_err(Into::into);
             }
             if payload[2] != 0 {
                 return Err(SessionError::NoiseProtocol("invalid final flag".into()));
@@ -751,12 +774,26 @@ pub fn short_auth_string(hash: &[u8], initiator_x: &[u8; 32], responder_x: &[u8;
     format!("{:06}", number % 1_000_000)
 }
 
+fn compatible_version(version: u16) -> bool {
+    version >> 8 == PROTOCOL_VERSION >> 8 && version <= PROTOCOL_VERSION
+}
+
+fn transport_max_frame(transport_tag: u8) -> usize {
+    match transport_tag {
+        xtrans_proto::consts::transport::BLE => MAX_FRAME_BLE,
+        _ => MAX_FRAME_LAN,
+    }
+}
+
 fn validate_hello(hello: &Hello, peer_id: [u8; 8]) -> Result<()> {
-    if hello.ver >> 8 != PROTOCOL_VERSION >> 8 {
+    if !compatible_version(hello.ver) {
         return Err(SessionError::InvalidWire("incompatible protocol version"));
     }
     if hello.dev_id != peer_id {
         return Err(SessionError::IdentityMismatch);
+    }
+    if hello.max_frame == 0 {
+        return Err(SessionError::InvalidWire("invalid HELLO max_frame"));
     }
     Ok(())
 }

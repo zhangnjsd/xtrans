@@ -441,7 +441,7 @@ Repeat chunk_count-first_idx times:
 ```
 
 - The receiver places data at `first_idx + sequence`. `len` must equal `chunk_size`, except for the final chunk.
-- If link loss resets the stream, resume using the `.part` file and bitmap already written to disk.
+- If link loss resets the stream, resume using `.xtrans-<tid>/data.part` and the bitmap already written to disk.
 - After the receiver verifies `TRANSFER_END` (both hashes pass), it echoes the same `TRANSFER_END` back on the control stream. The sender keeps the transfer unfinished until this confirmation arrives, so a link loss before it triggers the resume flow in §8.2.
 
 ### 7.4 Discovery
@@ -486,10 +486,10 @@ Receiver:
 ```
 Idle → (Offer) → WaitingUser → Accepted → Receiving → Verifying → Done
                             ↘ Rejected
-Receiving → (link lost) → Persisted(.part+.xtmeta) → (reconnected) → Receiving
+Receiving → (link lost) → Persisted(.xtrans-<tid>/) → (reconnected) → Receiving
 ```
 
-### 8.3 Resume Metadata `*.xtmeta`
+### 8.3 Resume Metadata `.xtrans-<tid>/resume.xtmeta`
 
 Metadata uses CBOR encoding.
 
@@ -504,7 +504,7 @@ Metadata uses CBOR encoding.
 | 7 | `peer` dev_id |
 | 8 | `name` |
 
-After both whole-file `blake3` and `sha256` pass, atomically rename `.part` to the final name and delete `.xtmeta`.
+After both whole-file `blake3` and `sha256` pass, commit `data.part` to the final name without replacing an existing file, then delete `resume.xtmeta` and the transfer directory.
 
 ### 8.4 Link Migration
 

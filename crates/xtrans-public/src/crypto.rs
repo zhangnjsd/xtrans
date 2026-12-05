@@ -19,12 +19,13 @@ impl SharedSecret {
     /// Derives the shared secret from the peer's raw X25519 public key bytes.
     pub fn from_bytes(private: &StaticSecret, peer: [u8; 32]) -> Result<Self> {
         let peer = PublicKey::from(peer);
-        if *peer.as_bytes() == [0u8; 32] {
+        let secret = private.diffie_hellman(&peer);
+        if !secret.was_contributory() {
             return Err(Error::InvalidArgument(
-                "peer X25519 key is all zeros".into(),
+                "peer X25519 key is not contributory".into(),
             ));
         }
-        Ok(Self(private.diffie_hellman(&peer).to_bytes()))
+        Ok(Self(secret.to_bytes()))
     }
 }
 
@@ -105,5 +106,15 @@ mod tests {
         let ct = cipher.encrypt(42, b"hello").unwrap();
         assert_eq!(cipher.decrypt(42, &ct).unwrap(), b"hello");
         assert!(cipher.decrypt(43, &ct).is_err());
+    }
+
+    #[test]
+    fn low_order_peer_key_is_rejected() {
+        let private = StaticSecret::from([2; 32]);
+        let mut low_order = [0; 32];
+        low_order[0] = 1;
+        for peer in [[0; 32], low_order] {
+            assert!(SharedSecret::from_bytes(&private, peer).is_err());
+        }
     }
 }

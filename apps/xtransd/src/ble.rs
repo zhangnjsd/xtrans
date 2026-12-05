@@ -23,6 +23,7 @@ use crate::net::{self, Ctx, Inbox, PeerSession};
 /// How long the user may take to compare the SAS before the pairing lapses.
 const PUMP_INTERVAL: Duration = Duration::from_millis(50);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_DEFERRED_FRAMES: usize = 32;
 
 /// How often the desktop looks for nearby phones.
 const SCAN_INTERVAL: Duration = Duration::from_secs(10);
@@ -398,7 +399,13 @@ impl FrameIo for BleData {
                 if frame.message_type == TransferData::TYPE {
                     return Ok(frame);
                 }
-                self.deferred.lock().unwrap().push(frame);
+                let mut deferred = self.deferred.lock().unwrap();
+                if deferred.len() >= MAX_DEFERRED_FRAMES {
+                    return Err(xtrans_engine::EngineError::Peer(
+                        "too many control frames arrived during a BLE transfer".into(),
+                    ));
+                }
+                deferred.push(frame);
             }
         })
     }

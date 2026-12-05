@@ -1,27 +1,51 @@
-# Android native
+# Android native client
+
+The Android client is a Kotlin/Compose application around the `xtrans-mobile` UniFFI crate. LAN, BLE, routing, and protocol logic live in Rust; Kotlin provides Android services and platform callbacks.
 
 ## Build
 
-Install JDK 17, Android SDK 35, Android NDK 27+ and `cargo-ndk`. Add the Android Rust targets with `rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`. Set `ANDROID_HOME` and `ANDROID_NDK_HOME`.
+Requirements:
+
+- JDK 17 or newer
+- Android SDK 35
+- Android NDK 27+
+- `cargo-ndk`
+- Android Rust targets:
 
 ```sh
-./android-native/build-bindings.sh debug
-cd android-native
-gradle :app:assembleDebug
-adb install app/build/outputs/apk/debug/app-debug.apk
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 ```
 
-`build-bindings.sh` creates Kotlin bindings under `core/src/main/java/uniffi/xtrans/` and, when an NDK is installed, copies `libxtrans_mobile.so` into the ABI directories. It is safe to run the script without an NDK for host tests and binding generation. The generated bindings are build products, not source to edit. Do not add this crate back to the root Cargo workspace; it has explicit versions so it can build independently.
+Set `ANDROID_HOME` and `ANDROID_NDK_HOME`. The repository has no Gradle wrapper, so set `GRADLE` to a local Gradle executable or use the installed Gradle directly.
 
-The current checkout does not include Gradle wrapper JARs. Run `gradle wrapper --gradle-version 9.0` once with a locally installed Gradle, then use `./gradlew` thereafter. Android builds require the generated UniFFI sources and at least one packaged native ABI; they cannot be completed in a host-only environment without an NDK.
+Build from the repository root:
+
+```sh
+just android-bindings
+just android-apk
+just android-install
+```
+
+`just android` builds the package and copies it to `target/dist`. If `XTRANS_KEYSTORE` is set, the release package is signed; otherwise it remains unsigned. Run `just android-key` once to create a keystore.
+
+`build-bindings.sh` validates its mode, regenerates the Kotlin bindings, builds the host library for JVM tests, and builds the three Android ABIs. APK builds fail when the NDK is missing instead of silently reusing stale native libraries. To regenerate only host bindings, run:
+
+```sh
+XTRANS_BINDINGS_ONLY=1 bash android-native/build-bindings.sh release
+```
 
 ## Integration
 
-- `XtransApplication` owns one `XtransRuntime`; `XtransService` owns foreground lifecycle. Grant nearby-device, Wi-Fi and notification permissions before starting the service, and opt out of battery restrictions if persistent background operation is needed.
-- Clipboard access is foreground/user-initiated on modern Android. `AndroidPlatformClipboard` polls only while a lifecycle observer permits it; incoming clips are written by the Rust callback.
-- `ACTION_SEND` accepts any single document MIME type. The picker uses `ACTION_OPEN_DOCUMENT`; persistable URI permissions and `ContentResolver` streams mean no broad storage permission or image-only conversion is used.
+- `XtransApplication` owns one `XtransRuntime`; `XtransService` owns foreground lifecycle. Grant nearby-device, Wi-Fi, and notification permissions before starting the service, and exempt the app from battery restrictions when persistent background operation is needed.
+- Android 10+ restricts clipboard reads to focused apps and the default input method. The app polls while allowed and provides `PROCESS_TEXT` and share-sheet entry points. With Shizuku running and authorized, clipboard reads and text writes also work in the background.
+- `ACTION_SEND` accepts any single document MIME type. The picker uses `ACTION_OPEN_DOCUMENT`; persistable URI permissions and `ContentResolver` streams avoid broad storage permissions.
 - Choose a receive folder with `ACTION_OPEN_DOCUMENT_TREE`. Without a chosen folder, received files are kept in app-private `files/incoming`.
-- GATT reassembles BLE fragments and passes complete frames into Rust. NSD supplies discovered peers. File offers must be accepted in the UI before streaming begins.
-- Protocol checks run on the host with `cargo test --manifest-path crates/xtrans-mobile/Cargo.toml`.
+- Rust owns BLE fragmentation, reassembly, credit flow control, and session encryption. Kotlin forwards raw GATT writes and notifications.
+- NSD supplies discovered peers. The mobile engine connects through QUIC using the shared LAN session implementation.
+- File offers are accepted automatically only when the auto-receive switch is enabled; otherwise the UI asks before streaming begins.
+- The JVM encoding test loads the host `libxtrans_mobile.so` through JNA:
 
-The GATT transport is the mobile bootstrap/control path. Production LAN QUIC/P2P socket integration must supply the peer connection and the 64 KiB credit path from the core transport; advertising NSD alone does not create a connection.
+```sh
+export ANDROID_HOME=/opt/android-sdk
+gradle -p android-native :core:testReleaseUnitTest
+```

@@ -62,6 +62,9 @@ struct Config {
     ble_enabled: bool,
     clipboard_enabled: bool,
     relay_url: Option<String>,
+    /// Read from XTRANS_RELAY_TOKEN; never written to the configuration file.
+    #[serde(skip)]
+    relay_token: Option<String>,
     /// STUN servers for direct connections across networks, comma separated.
     /// Empty means self-hosted STUN only.
     stun_servers: String,
@@ -94,6 +97,7 @@ impl Default for Config {
             ble_enabled: true,
             clipboard_enabled: true,
             relay_url: None,
+            relay_token: None,
             stun_servers: String::new(),
             routing_lock: None,
             routing_hysteresis: 10,
@@ -130,6 +134,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let mut config: Config = confy::load_path(data_dir.join("config.toml"))?;
+    config.relay_token = std::env::var("XTRANS_RELAY_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
     let device_id = identity.display_id().to_string();
     if cli.relay.is_some() {
         config.relay_url = cli.relay;
@@ -146,6 +153,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(clipboard) => Some(Arc::new(tokio::sync::Mutex::new(clipboard))),
             Err(error) => {
                 tracing::warn!(%error, "desktop clipboard unavailable; clipboard sync disabled");
+                config.clipboard_enabled = false;
                 None
             }
         }
@@ -181,8 +189,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     device_name: config.device_name,
                     transfer_dir: config.transfer_dir,
                     auto_accept: config.auto_accept,
+                    clipboard_enabled: config.clipboard_enabled,
                     clipboard,
                     relay_url: config.relay_url.clone(),
+                    relay_token: config.relay_token.clone(),
                     lan_enabled: config.lan_enabled,
                     stun_servers,
                 },
@@ -202,17 +212,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     clip_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     if !cli.headless {
         let tray_service = service.clone();
+        let tray_shutdown = shutdown_tx.clone();
         tokio::spawn(async move {
             if let Err(error) = tray::run(tray_service).await {
-                tracing::warn!(%error, "tray unavailable; continuing in headless mode");
+                tracing::error!(%error, "tray unavailable");
             }
+            let _ = tray_shutdown.send_replace(true);
         });
     }
     tracing::info!(device_id = %device_id, "xtransd started");
+    let mut shutdown_watch = shutdown_tx.subscribe();
+    #[cfg(unix)]
+    let mut terminate =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     loop {
         let online: Vec<[u8; 8]> = live.online.keys().copied().collect();
+        let terminate_signal = async {
+            #[cfg(unix)]
+            match terminate.as_mut() {
+                Some(signal) => {
+                    signal.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+            #[cfg(not(unix))]
+            std::future::pending::<()>().await;
+        };
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
+            _ = shutdown_watch.changed() => break,
+            _ = terminate_signal => break,
             _ = clip_poll.tick() => {
                 if config.clipboard_enabled
                     && let Some(outbox) = poll_clipboard(&mut clip_engine, &clipboard).await
@@ -229,7 +258,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             command = command_rx.recv() => match command {
                 Some(ipc::IpcCommand::UpdateSettings { settings }) => {
-                    if let Some(enabled) = settings.clipboard_enabled { config.clipboard_enabled = enabled; }
+                    if let Some(enabled) = settings.clipboard_enabled {
+                        if enabled && clipboard.is_none() {
+                            config.clipboard_enabled = false;
+                            live.notice = "Clipboard is unavailable; restart the daemon in a graphical session to enable it.".into();
+                        } else {
+                            config.clipboard_enabled = enabled;
+                        }
+                    }
                     if let Some(enabled) = settings.auto_accept { config.auto_accept = enabled; }
                     if let Some(path) = settings.receive_dir { config.transfer_dir = PathBuf::from(path); }
                     if settings.relay_url.is_some() { config.relay_url = settings.relay_url; }
@@ -241,10 +277,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Some(ipc::IpcCommand::ReloadConfig) => {
                     match confy::load_path::<Config>(data_dir.join("config.toml")) {
-                        Ok(loaded) => {
+                        Ok(mut loaded) => {
+                            if loaded.clipboard_enabled && clipboard.is_none() {
+                                loaded.clipboard_enabled = false;
+                                live.notice = "Clipboard is unavailable; restart the daemon in a graphical session to enable it.".into();
+                            } else {
+                                live.notice = format!("Configuration reloaded from {}", data_dir.join("config.toml").display());
+                            }
                             config = loaded;
                             push_runtime_settings(&net_tx, &config).await;
-                            live.notice = format!("Configuration reloaded from {}", data_dir.join("config.toml").display());
                         }
                         Err(error) => live.notice = format!("Configuration could not be reloaded: {error}"),
                     }
@@ -558,11 +599,18 @@ const STATE_DONE: i64 = 3;
 const STATE_INTERRUPTED: i64 = 4;
 
 fn decode_id(text: &str) -> Option<[u8; 8]> {
-    let bytes: Vec<u8> = (0..text.len())
-        .step_by(2)
-        .map(|offset| u8::from_str_radix(&text[offset..offset + 2], 16).ok())
-        .collect::<Option<_>>()?;
-    bytes.try_into().ok()
+    if text.len() != 16 {
+        return None;
+    }
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut id = [0_u8; 8];
+    for (byte, pair) in id.iter_mut().zip(pairs) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(id)
 }
 
 /// Polls the desktop clipboard once; returns a push when the content changed.
@@ -681,7 +729,9 @@ async fn push_runtime_settings(net_tx: &tokio::sync::mpsc::Sender<net::Command>,
         .send(net::Command::UpdateSettings(net::RuntimeSettings {
             transfer_dir: config.transfer_dir.clone(),
             auto_accept: config.auto_accept,
+            clipboard_enabled: config.clipboard_enabled,
             relay_url: config.relay_url.clone(),
+            relay_token: config.relay_token.clone(),
             transport_lock: lock_transport(config.routing_lock.as_deref()),
             direct_only: config.routing_lock.as_deref() == Some("direct"),
         }))
@@ -736,6 +786,16 @@ async fn apply_event(
             live.pairing = None;
             live.notice = reason;
         }
+        net::NetEvent::PairingExpired { peer } => {
+            if live
+                .pairing
+                .as_ref()
+                .is_some_and(|request| request.peer_id == hex(&peer))
+            {
+                live.pairing = None;
+                live.notice = "Pairing request expired; start pairing again.".into();
+            }
+        }
         net::NetEvent::RelaySend { peer, outbox } => {
             let _ = net_tx.send(net::Command::Peer(peer, outbox)).await;
         }
@@ -762,6 +822,7 @@ async fn apply_event(
                     .map_or(hex(&peer), |(name, _)| name.clone())
             );
         }
+        net::NetEvent::Notice { message } => live.notice = message,
         net::NetEvent::Listening(addresses) => {
             live.listen = addresses.iter().map(ToString::to_string).collect()
         }

@@ -135,11 +135,12 @@ impl Clipboard {
             if self.seen.contains_key(&push.sha256) {
                 return Ok((ClipAction::Duplicate, status(CLIP_DUPLICATE)));
             }
-            if self.record(push.sha256, now_ms, false).is_none() {
+            if self.is_recent(push.sha256, now_ms) {
                 return Ok((ClipAction::Oscillating, status(CLIP_DUPLICATE)));
             }
-            self.applied_hash = Some(push.sha256);
             sink.apply(&content.0).await?;
+            let _ = self.record(push.sha256, now_ms, false);
+            self.applied_hash = Some(push.sha256);
             Ok((ClipAction::Applied(push), status(CLIP_APPLIED)))
         })
     }
@@ -160,11 +161,17 @@ impl Clipboard {
     fn record(&mut self, hash: [u8; 32], now_ms: u64, sending: bool) -> Option<()> {
         self.recent
             .retain(|(_, timestamp)| now_ms.saturating_sub(*timestamp) <= self.heartbeat_ms);
-        if !sending && self.recent.iter().any(|(old, _)| *old == hash) {
+        if !sending && self.is_recent(hash, now_ms) {
             return None;
         }
         self.recent.push_back((hash, now_ms));
         self.seen.insert(hash, now_ms);
         Some(())
+    }
+
+    fn is_recent(&self, hash: [u8; 32], now_ms: u64) -> bool {
+        self.recent.iter().any(|(old, timestamp)| {
+            *old == hash && now_ms.saturating_sub(*timestamp) <= self.heartbeat_ms
+        })
     }
 }

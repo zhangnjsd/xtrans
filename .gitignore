@@ -1,5 +1,7 @@
 /target
 /*/*/target
+__pycache__/
+*.py[cod]
 # Release signing key; create it with scripts/create-release-key.sh
 android-native/*.keystore
 android-native/*.jks

@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use xtrans_engine::clipboard::{CLIP_APPLIED, CLIP_DUPLICATE};
-use xtrans_engine::io::{FrameIo, IoFuture, MemoryClipboard};
+use xtrans_engine::io::{ClipboardSink, FrameIo, IoFuture, MemoryClipboard};
 use xtrans_engine::{
     CHUNK_SIZE, ChunkBitmap, ChunkStorage, Chunker, ClipAction, Clipboard, Engine, EngineError,
     Receiver, Sender, TransferPlan, WINDOW_SIZE,
@@ -28,8 +28,12 @@ fn write_sample(directory: &tempfile::TempDir) -> (File, Vec<u8>) {
 }
 
 fn end(bytes: &[u8]) -> TransferEnd {
+    end_with_tid(bytes, 7)
+}
+
+fn end_with_tid(bytes: &[u8], tid: u64) -> TransferEnd {
     TransferEnd {
-        tid: 7,
+        tid,
         ok: true,
         blake3: *blake3::hash(bytes).as_bytes(),
         req: 19,
@@ -37,9 +41,13 @@ fn end(bytes: &[u8]) -> TransferEnd {
 }
 
 fn offer(bytes: &[u8]) -> TransferOffer {
+    offer_with_tid(bytes, 7, "sample.bin")
+}
+
+fn offer_with_tid(bytes: &[u8], tid: u64, name: &str) -> TransferOffer {
     TransferPlan::from_bytes(bytes)
         .unwrap()
-        .offer(7, "sample.bin".into(), 1, None, 19)
+        .offer(tid, name.into(), 1, None, 19)
         .unwrap()
 }
 
@@ -116,7 +124,7 @@ fn reassembles_out_of_order_and_checks_full_hashes() {
     }
     let final_path = receiver.verify(&sender.finish(19).unwrap()).unwrap();
     assert_eq!(fs::read(final_path).unwrap(), bytes);
-    assert!(!directory.path().join("sample.bin.xtmeta").exists());
+    assert!(!directory.path().join(".xtrans-7").exists());
 }
 
 #[test]
@@ -175,6 +183,56 @@ fn resume_survives_receiver_reopen_and_skips_chunks() {
     }
     let final_path = receiver.verify(&sender.finish(19).unwrap()).unwrap();
     assert_eq!(fs::read(final_path).unwrap(), bytes);
+}
+
+#[test]
+fn same_name_transfers_use_isolated_partial_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let first_bytes = b"first".repeat(5_000);
+    let second_bytes = b"second".repeat(6_000);
+    let (mut first_receiver, _) = Receiver::open(
+        offer_with_tid(&first_bytes, 7, "same.bin"),
+        [1; 8],
+        directory.path(),
+    )
+    .unwrap();
+    let mut first_chunker = Chunker::from_bytes(first_bytes.clone()).unwrap();
+    let mut first_chunk = first_chunker.chunk(0).unwrap();
+    first_chunk.tid = 7;
+    first_receiver.receive(first_chunk).unwrap();
+
+    let (mut second_receiver, _) = Receiver::open(
+        offer_with_tid(&second_bytes, 8, "same.bin"),
+        [1; 8],
+        directory.path(),
+    )
+    .unwrap();
+    assert!(directory.path().join(".xtrans-7/data.part").exists());
+    assert!(directory.path().join(".xtrans-8/data.part").exists());
+
+    for index in 1..first_chunker.plan().chunk_count {
+        let mut chunk = first_chunker.chunk(index).unwrap();
+        chunk.tid = 7;
+        first_receiver.receive(chunk).unwrap();
+    }
+    let first_path = first_receiver
+        .verify(&end_with_tid(&first_bytes, 7))
+        .unwrap();
+    assert_eq!(fs::read(first_path).unwrap(), first_bytes);
+
+    let mut second_chunker = Chunker::from_bytes(second_bytes.clone()).unwrap();
+    for index in 0..second_chunker.plan().chunk_count {
+        let mut chunk = second_chunker.chunk(index).unwrap();
+        chunk.tid = 8;
+        second_receiver.receive(chunk).unwrap();
+    }
+    let second_path = second_receiver
+        .verify(&end_with_tid(&second_bytes, 8))
+        .unwrap();
+    assert_eq!(second_path, directory.path().join("same (1).bin"));
+    assert_eq!(fs::read(second_path).unwrap(), second_bytes);
+    assert!(!directory.path().join(".xtrans-7").exists());
+    assert!(!directory.path().join(".xtrans-8").exists());
 }
 
 #[test]
@@ -278,6 +336,63 @@ async fn clipboard_inline_dedup_and_write_loop_suppression() {
         sink.content(&Clipboard::hash(b"hello")),
         Some(&b"hello"[..])
     );
+}
+
+#[derive(Default)]
+struct FallbackClipboard {
+    fail: bool,
+    content: Vec<u8>,
+}
+
+impl ClipboardSink for FallbackClipboard {
+    fn apply<'a>(&'a mut self, content: &'a [u8]) -> IoFuture<'a, ()> {
+        Box::pin(async move {
+            if self.fail {
+                return Err(EngineError::Peer("clipboard unavailable".into()));
+            }
+            self.content = content.to_vec();
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn clipboard_failed_apply_can_be_retried() {
+    let mut sender_clipboard = Clipboard::default();
+    let (push, _) = sender_clipboard
+        .make_push(
+            [6; 16],
+            ClipKind::Text,
+            "text/plain".into(),
+            b"retry",
+            100,
+            3,
+        )
+        .unwrap();
+    let mut clipboard = Clipboard::default();
+    let mut sink = FallbackClipboard {
+        fail: true,
+        ..FallbackClipboard::default()
+    };
+
+    assert!(matches!(
+        clipboard.receive(push.clone(), &mut sink, 1_000).await,
+        Err(EngineError::Peer(message)) if message == "clipboard unavailable"
+    ));
+    assert!(sink.content.is_empty());
+
+    sink.fail = false;
+    let (action, ack) = clipboard
+        .receive(push.clone(), &mut sink, 1_001)
+        .await
+        .unwrap();
+    assert!(matches!(action, ClipAction::Applied(_)));
+    assert_eq!(ack.status, CLIP_APPLIED);
+    assert_eq!(sink.content, b"retry");
+    assert_eq!(clipboard.on_local_change(b"retry", 1_002).unwrap(), None);
+
+    let (_, ack) = clipboard.receive(push, &mut sink, 1_003).await.unwrap();
+    assert_eq!(ack.status, CLIP_DUPLICATE);
 }
 
 #[tokio::test]

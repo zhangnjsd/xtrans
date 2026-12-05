@@ -1,14 +1,25 @@
 #!/bin/sh
 set -eu
 
+: "${HOME:?HOME is not set}"
 runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export XDG_RUNTIME_DIR="$runtime_dir"
 
-if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "$runtime_dir/bus" ]; then
+if [ -S "$runtime_dir/bus" ]; then
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus"
+else
+    unset DBUS_SESSION_BUS_ADDRESS
 fi
 
-if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+wayland_ok=false
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    case "$WAYLAND_DISPLAY" in
+        /*) [ -S "$WAYLAND_DISPLAY" ] && wayland_ok=true ;;
+        *) [ -S "$runtime_dir/$WAYLAND_DISPLAY" ] && wayland_ok=true ;;
+    esac
+fi
+if [ "$wayland_ok" = false ]; then
+    unset WAYLAND_DISPLAY
     for socket in "$runtime_dir"/wayland-[0-9]*; do
         if [ -S "$socket" ]; then
             export WAYLAND_DISPLAY="${socket##*/}"
@@ -17,13 +28,24 @@ if [ -z "${WAYLAND_DISPLAY:-}" ]; then
     done
 fi
 
-if [ -z "${DISPLAY:-}" ]; then
+display_ok=false
+if [ -n "${DISPLAY:-}" ]; then
+    display_number="${DISPLAY#:}"
+    display_number="${display_number%%.*}"
+    [ -S "/tmp/.X11-unix/X$display_number" ] && display_ok=true
+fi
+if [ "$display_ok" = false ]; then
+    unset DISPLAY
     for socket in /tmp/.X11-unix/X[0-9]*; do
         if [ -S "$socket" ]; then
             export DISPLAY=":${socket##*/X}"
             break
         fi
     done
+fi
+
+if [ -n "${XAUTHORITY:-}" ] && [ ! -r "$XAUTHORITY" ]; then
+    unset XAUTHORITY
 fi
 
 exec "$HOME/.local/bin/xtransd" "$@"

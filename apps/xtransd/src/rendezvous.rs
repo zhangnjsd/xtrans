@@ -6,7 +6,12 @@
 //! the handshake hash, then both show the SAS for the user to compare. On
 //! confirmation the peer is stored as trusted and reached through the relay.
 
-use std::{collections::VecDeque, future::Future, pin::Pin, time::Duration};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
+    time::{Duration, Instant},
+};
 
 use xtrans_proto::{consts::transport, msg::Hello};
 use xtrans_public::Rendezvous;
@@ -18,16 +23,42 @@ use crate::net::Ctx;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Upper bound on the whole handshake; the server slot expires after five minutes.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A pairing that waits for the user's decision after a rendezvous handshake.
 pub(crate) struct PendingRendezvous {
     pub(crate) request: PairingRequest,
     pub(crate) hello: Hello,
+    started_at: Instant,
+}
+
+pub(crate) async fn prune_pending(ctx: &Ctx) {
+    let expired: Vec<[u8; 8]> = {
+        let mut pending = ctx.pending_rendezvous.lock().await;
+        let now = Instant::now();
+        let expired: Vec<_> = pending
+            .iter()
+            .filter_map(|(id, pending)| {
+                (now.duration_since(pending.started_at) > PAIRING_TIMEOUT).then_some(*id)
+            })
+            .collect();
+        for id in &expired {
+            pending.remove(id);
+        }
+        expired
+    };
+    for id in expired {
+        let _ = ctx
+            .events
+            .send(crate::net::NetEvent::PairingExpired { peer: id })
+            .await;
+    }
 }
 
 /// Runs the rendezvous handshake and reports the SAS to the daemon.
 pub(crate) async fn pair(ctx: Ctx, relay_url: String, code: String) {
-    let client = match xtrans_public::RelayClient::new(&relay_url, None) {
+    let token = ctx.settings.read().unwrap().relay_token.clone();
+    let client = match xtrans_public::RelayClient::new(&relay_url, token) {
         Ok(client) => client,
         Err(error) => {
             tracing::warn!(%error, "relay client setup failed; rendezvous pairing cancelled");
@@ -89,7 +120,7 @@ pub(crate) async fn pair(ctx: Ctx, relay_url: String, code: String) {
     let (core, request) = match outcome {
         Ok(result) => result,
         Err(error) => {
-            tracing::warn!(%error, %code, "rendezvous handshake failed");
+            tracing::warn!(%error, "rendezvous handshake failed");
             pairing_failed(&ctx, format!("Rendezvous handshake failed: {error}")).await;
             return;
         }
@@ -103,6 +134,7 @@ pub(crate) async fn pair(ctx: Ctx, relay_url: String, code: String) {
         PendingRendezvous {
             request,
             hello: hello.clone(),
+            started_at: Instant::now(),
         },
     );
     let _ = ctx
@@ -117,7 +149,7 @@ pub(crate) async fn pair(ctx: Ctx, relay_url: String, code: String) {
 
 /// Stores the peer as trusted once the user accepts the SAS.
 pub(crate) fn finish(ctx: &Ctx, pending: PendingRendezvous, accept: bool) {
-    let PendingRendezvous { request, hello } = pending;
+    let PendingRendezvous { request, hello, .. } = pending;
     if !accept {
         return;
     }

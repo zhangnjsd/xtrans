@@ -4,6 +4,16 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val workspaceManifest = rootProject.file("../Cargo.toml").readText()
+val workspacePackage = workspaceManifest
+    .substringAfter("[workspace.package]", "")
+    .substringBefore("\n[")
+val releaseVersion = Regex("""(?m)^version\s*=\s*"([^"]+)"""")
+    .find(workspacePackage)
+    ?.groupValues
+    ?.get(1)
+    ?: error("workspace.package.version is missing from Cargo.toml")
+
 android {
     namespace = "org.xtrans.app"
     compileSdk = 35
@@ -13,7 +23,7 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = releaseVersion
     }
 
     buildFeatures { compose = true }

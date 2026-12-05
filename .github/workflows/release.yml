@@ -64,6 +64,7 @@ jobs:
           install -Dm755 packaging/systemd/xtransd-session "$stage/packaging/systemd/xtransd-session"
           install -Dm644 packaging/systemd/xtransd.service "$stage/packaging/systemd/xtransd.service"
           install -Dm644 README.md "$stage/README.md"
+          install -Dm644 LICENSE "$stage/LICENSE"
           mkdir -p "$stage/docs"
           cp docs/*.md "$stage/docs/"
           mkdir -p target/dist

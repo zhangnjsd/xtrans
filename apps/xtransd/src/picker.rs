@@ -51,8 +51,7 @@ pub async fn pick_files(title: &str) -> Option<Vec<PathBuf>> {
         }
         let text = String::from_utf8_lossy(&output.stdout);
         let paths: Vec<PathBuf> = text
-            .split(['\n', '|'])
-            .map(str::trim)
+            .lines()
             .filter(|line| !line.is_empty())
             .map(PathBuf::from)
             .collect();

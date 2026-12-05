@@ -5,7 +5,7 @@
 Like Windows Phone but never considered cloning screen.
 
 - Realtime Clipboard sync (Texts & Image) via BLE or LAN
-- Local document transferring
+- Local document transferring, one file per transfer
 
 ## Build
 
@@ -43,6 +43,8 @@ After `just release`, run `./install.sh`. The installer places `xtransd` under `
 systemctl --user status xtransd.service
 journalctl --user -u xtransd.service -f
 ```
+
+For a relay that requires authentication, set `XTRANS_RELAY_TOKEN` in the daemon environment. The installer imports it into the user service. Tokens are read from the environment and are never written to the configuration file.
 
 See [`RELEASE.md`](./docs/RELEASE.md) for artifact installation, service commands, and the GitHub Actions workflow.
 

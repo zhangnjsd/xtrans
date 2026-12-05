@@ -2,7 +2,11 @@ use crate::{Error, Result};
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig};
 use rustls::{
     RootCertStore,
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    client::{
+        WebPkiServerVerifier,
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    },
+    crypto::WebPkiSupportedAlgorithms,
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use sha2::{Digest, Sha256};
@@ -69,6 +73,19 @@ impl QuicConfig {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let roots = RootCertStore::empty();
+        let normal = if self.expected_peer_spki_sha256.is_none() {
+            Some(
+                WebPkiServerVerifier::builder_with_provider(
+                    Arc::new(roots.clone()),
+                    provider.clone(),
+                )
+                .build()
+                .map_err(|e| Error::Quic(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let algorithms = provider.signature_verification_algorithms;
         let mut tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(rustls::DEFAULT_VERSIONS)
             .map_err(|e| Error::Quic(e.to_string()))?
@@ -78,6 +95,8 @@ impl QuicConfig {
         tls.dangerous()
             .set_certificate_verifier(Arc::new(PinnedVerifier {
                 expected: self.expected_peer_spki_sha256,
+                normal,
+                algorithms,
             }));
         let mut config = ClientConfig::new(Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(tls)
@@ -230,16 +249,18 @@ impl QuicStream {
 #[derive(Debug)]
 struct PinnedVerifier {
     expected: Option<[u8; 32]>,
+    normal: Option<Arc<WebPkiServerVerifier>>,
+    algorithms: WebPkiSupportedAlgorithms,
 }
 
 impl ServerCertVerifier for PinnedVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         if let Some(expected) = self.expected {
             let (_, cert) = x509_parser::certificate::X509Certificate::from_der(end_entity)
@@ -250,28 +271,31 @@ impl ServerCertVerifier for PinnedVerifier {
                     "peer certificate fingerprint mismatch".into(),
                 ));
             }
+            Ok(ServerCertVerified::assertion())
+        } else {
+            self.normal
+                .as_ref()
+                .ok_or_else(|| rustls::Error::General("no certificate verifier configured".into()))?
+                .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
         }
-        Ok(ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
     }
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.algorithms.supported_schemes()
     }
 }

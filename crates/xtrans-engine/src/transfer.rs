@@ -69,9 +69,16 @@ pub struct TransferPlan {
 impl TransferPlan {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, EngineError> {
         let chunk_count = chunk_count(bytes.len() as u64)?;
-        let mut chunks = Vec::with_capacity(chunk_count as usize);
+        let inline_hashes = chunk_count <= MAX_INLINE_CHUNKS;
+        let mut chunks = if inline_hashes {
+            Vec::with_capacity(chunk_count as usize)
+        } else {
+            Vec::new()
+        };
         for chunk in bytes.chunks(CHUNK_SIZE as usize) {
-            chunks.push(*blake3::hash(chunk).as_bytes());
+            if inline_hashes {
+                chunks.push(*blake3::hash(chunk).as_bytes());
+            }
         }
         Ok(Self {
             size: bytes.len() as u64,
@@ -92,7 +99,12 @@ impl TransferPlan {
         let count = chunk_count(size)?;
         let mut sha256 = Sha256::new();
         let mut blake3 = Hasher::new();
-        let mut chunk_hashes = Vec::with_capacity(count as usize);
+        let inline_hashes = count <= MAX_INLINE_CHUNKS;
+        let mut chunk_hashes = if inline_hashes {
+            Vec::with_capacity(count as usize)
+        } else {
+            Vec::new()
+        };
         let mut buffer = vec![0; CHUNK_SIZE as usize];
         for index in 0..count {
             let expected = chunk_len(size, index)?;
@@ -101,7 +113,9 @@ impl TransferPlan {
             let chunk: &[u8] = chunk;
             sha256.update(chunk);
             blake3.update(chunk);
-            chunk_hashes.push(*blake3::hash(chunk).as_bytes());
+            if inline_hashes {
+                chunk_hashes.push(*blake3::hash(chunk).as_bytes());
+            }
         }
         Ok(Self {
             size,
@@ -177,7 +191,9 @@ impl Chunker {
         let mut data = vec![0; expected];
         self.source
             .read_at(u64::from(index) * u64::from(CHUNK_SIZE), &mut data)?;
-        if blake3::hash(&data).as_bytes() != &self.plan.chunk_hashes[index as usize] {
+        if let Some(expected) = self.plan.chunk_hashes.get(index as usize)
+            && blake3::hash(&data).as_bytes() != expected
+        {
             return Err(EngineError::InvalidTransfer("source file changed".into()));
         }
         Ok(TransferData {
@@ -375,6 +391,7 @@ pub trait ChunkStorage: Send {
 pub struct FileChunkStorage {
     file: File,
     part_path: PathBuf,
+    final_path: PathBuf,
 }
 
 impl ChunkStorage for FileChunkStorage {
@@ -399,9 +416,7 @@ impl ChunkStorage for FileChunkStorage {
     }
     fn commit(&mut self, _name: &str) -> Result<PathBuf, EngineError> {
         self.file.sync_all()?;
-        let final_path = unique_path(&self.part_path.with_extension(""));
-        fs::rename(&self.part_path, &final_path)?;
-        Ok(final_path)
+        commit_unique(&self.part_path, &self.final_path)
     }
 }
 
@@ -425,12 +440,13 @@ impl Receiver<FileChunkStorage> {
     ) -> Result<(Self, TransferAccept), EngineError> {
         fs::create_dir_all(directory.as_ref())?;
         let offer = FileOffer::new(offer)?;
-        let part_path = directory
+        let transfer_dir = directory
             .as_ref()
-            .join(format!("{}.part", offer.message().name));
-        let meta_path = directory
-            .as_ref()
-            .join(format!("{}.xtmeta", offer.message().name));
+            .join(format!(".xtrans-{}", offer.message().tid));
+        fs::create_dir_all(&transfer_dir)?;
+        let part_path = transfer_dir.join("data.part");
+        let meta_path = transfer_dir.join("resume.xtmeta");
+        let final_path = directory.as_ref().join(offer.message().name.clone());
         let mut part = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -461,6 +477,7 @@ impl Receiver<FileChunkStorage> {
             storage: FileChunkStorage {
                 file: part,
                 part_path,
+                final_path,
             },
             meta_path: Some(meta_path),
             sha256: Sha256::new(),
@@ -589,6 +606,9 @@ impl<S: ChunkStorage> Receiver<S> {
         let output = self.storage.commit(&self.offer.message().name)?;
         if let Some(path) = &self.meta_path {
             fs::remove_file(path)?;
+            if let Some(directory) = path.parent() {
+                let _ = fs::remove_dir(directory);
+            }
         }
         self.complete = true;
         Ok(output)
@@ -666,23 +686,29 @@ fn verify_stored_chunk(offer: &FileOffer, file: &mut File, index: u32) -> Result
     Ok(())
 }
 
-fn unique_path(original: &Path) -> PathBuf {
-    if !original.exists() {
-        return original.to_path_buf();
-    }
+fn commit_unique(part: &Path, original: &Path) -> Result<PathBuf, EngineError> {
     let stem = original.file_stem().unwrap_or_default().to_string_lossy();
     let extension = original.extension().map(|value| value.to_string_lossy());
-    for number in 1_u32.. {
+    for number in 0_u32.. {
         let name = match &extension {
-            Some(extension) => format!("{stem} ({number}).{extension}"),
-            None => format!("{stem} ({number})"),
+            Some(extension) if number > 0 => format!("{stem} ({number}).{extension}"),
+            Some(extension) => format!("{stem}.{extension}"),
+            None if number > 0 => format!("{stem} ({number})"),
+            None => stem.to_string(),
         };
         let candidate = original.with_file_name(name);
-        if !candidate.exists() {
-            return candidate;
+        match fs::hard_link(part, &candidate) {
+            Ok(()) => {
+                let _ = fs::remove_file(part);
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
         }
     }
-    unreachable!()
+    Err(EngineError::InvalidTransfer(
+        "could not allocate a unique destination".into(),
+    ))
 }
 
 fn chunk_count(size: u64) -> Result<u32, EngineError> {
@@ -699,4 +725,60 @@ fn chunk_len(size: u64, index: u32) -> Result<usize, EngineError> {
     }
     let offset = index as u64 * CHUNK_SIZE as u64;
     Ok((size - offset).min(CHUNK_SIZE as u64) as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ZeroSource(u64);
+
+    impl ChunkSource for ZeroSource {
+        fn size(&self) -> u64 {
+            self.0
+        }
+
+        fn read_at(&self, _offset: u64, data: &mut [u8]) -> Result<(), EngineError> {
+            data.fill(0);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn large_transfers_omit_inline_chunk_hashes() {
+        let size = u64::from(CHUNK_SIZE) * (u64::from(MAX_INLINE_CHUNKS) + 1);
+        let mut chunker = Chunker::with_source(Box::new(ZeroSource(size))).unwrap();
+
+        assert_eq!(chunker.plan().chunk_count, MAX_INLINE_CHUNKS + 1);
+        assert!(chunker.plan().chunk_hashes.is_empty());
+        assert_eq!(chunker.plan().chunk_hashes.capacity(), 0);
+        assert!(
+            chunker
+                .plan()
+                .offer(1, "large.bin".into(), 1, None, 1)
+                .unwrap()
+                .chunk_hashes
+                .is_none()
+        );
+        assert_eq!(
+            chunker.chunk(MAX_INLINE_CHUNKS).unwrap().data.0.len(),
+            CHUNK_SIZE as usize
+        );
+    }
+
+    #[test]
+    fn commit_does_not_replace_an_existing_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let part = directory.path().join("report.txt.part");
+        let final_path = directory.path().join("report.txt");
+        fs::write(&part, b"received").unwrap();
+        fs::write(&final_path, b"existing").unwrap();
+
+        let committed = commit_unique(&part, &final_path).unwrap();
+
+        assert_eq!(committed, directory.path().join("report (1).txt"));
+        assert_eq!(fs::read(&final_path).unwrap(), b"existing");
+        assert_eq!(fs::read(&committed).unwrap(), b"received");
+        assert!(!part.exists());
+    }
 }

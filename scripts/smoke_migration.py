@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -49,11 +50,11 @@ def main() -> int:
         # Drop A, the sender, mid-receive. B's session then fails while its
         # receiver still sits in the shared table; the session B opens after A
         # returns must continue that receiver instead of starting a new one.
-        part = root / "b" / "inbox" / "big.bin.part"
+        inbox = root / "b" / "inbox"
         deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline and not part.exists():
+        while time.monotonic() < deadline and not list(inbox.glob(".xtrans-*/data.part")):
             time.sleep(0.02)
-        assert part.exists(), f"{part} never appeared"
+        assert list(inbox.glob(".xtrans-*/data.part")), f"{inbox} never received partial data"
         a.kill()
         wait_for(b, lambda s: not [p for p in s["peers"] if p["online"]], "B sees A offline", timeout=45.0)
         a.log = open(a.dir.with_suffix(".log"), "a")
@@ -76,6 +77,11 @@ def main() -> int:
         assert final.read_bytes() == big.read_bytes(), "resumed file content differs"
         log = b.dir.with_suffix(".log").read_text()
         assert "continuing inbound transfer on a new session" in log, "B never announced a resume on the new session"
+        sender_log = a.dir.with_suffix(".log").read_text()
+        resumed = re.findall(r"resuming outbound transfer[^\n]*remaining_chunks=(\d+)", sender_log)
+        assert resumed, "A never logged the resumed chunk count"
+        total_chunks = (big.stat().st_size + 16383) // 16384
+        assert int(resumed[-1]) < total_chunks, "A resent the whole file instead of resuming"
         print(f"transfer migrated onto B's new session OK: {final.name} {final.stat().st_size} bytes")
         return 0
     finally:

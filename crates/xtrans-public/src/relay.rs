@@ -8,7 +8,7 @@ use reqwest::{
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::{
     connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
+    tungstenite::{Message, client::IntoClientRequest, handshake::client::Request},
 };
 
 #[derive(Debug, Clone)]
@@ -120,16 +120,18 @@ impl RelayClient {
     /// Opens the mailbox. `device` names this device when the relay runs without tokens;
     /// with a token the relay derives the identity from the `Authorization` header.
     pub async fn mailbox_for(&self, device: [u8; 8]) -> Result<Mailbox> {
+        let (socket, _) = connect_async(self.mailbox_request(device)?).await?;
+        Ok(Mailbox { socket })
+    }
+
+    fn mailbox_request(&self, device: [u8; 8]) -> Result<Request> {
         let mut url = format!("{}/v1/ws", self.base);
         if url.starts_with("https:") {
             url.replace_range(..6, "wss:");
         } else if url.starts_with("http:") {
             url.replace_range(..5, "ws:");
         }
-        if let Some(token) = &self.token {
-            url.push_str("?device=");
-            url.push_str(token);
-        } else {
+        if self.token.is_none() {
             url.push_str("?device=");
             url.push_str(&hex(&device));
         }
@@ -142,8 +144,7 @@ impl RelayClient {
                     .map_err(|_| Error::Authentication)?,
             );
         }
-        let (socket, _) = connect_async(request).await?;
-        Ok(Mailbox { socket })
+        Ok(request)
     }
 
     /// Opens the mailbox without naming a device; only useful when a token is configured.
@@ -362,4 +363,37 @@ async fn status(response: reqwest::Response) -> Error {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authenticated_mailbox_request_keeps_token_out_of_url() {
+        let client =
+            RelayClient::new("https://relay.example", Some("secret-token".into())).unwrap();
+        let request = client.mailbox_request([0xab; 8]).unwrap();
+        assert_eq!(request.uri().to_string(), "wss://relay.example/v1/ws");
+        assert_eq!(
+            request
+                .headers()
+                .get(AUTHORIZATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "Bearer secret-token"
+        );
+    }
+
+    #[test]
+    fn unauthenticated_mailbox_request_uses_device_query() {
+        let client = RelayClient::new("http://relay.example", None).unwrap();
+        let request = client.mailbox_request([0xab; 8]).unwrap();
+        assert_eq!(
+            request.uri().to_string(),
+            "ws://relay.example/v1/ws?device=abababababababab"
+        );
+        assert!(!request.headers().contains_key(AUTHORIZATION));
+    }
 }

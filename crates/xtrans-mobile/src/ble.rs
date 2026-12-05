@@ -18,7 +18,7 @@ use xtrans_proto::frame::Frame;
 use xtrans_session::{ByteStream, SessionCore};
 
 use crate::PlatformGattServer;
-use crate::lan::LanEvent;
+use crate::lan::{LanEvent, SendStatus};
 
 /// How long the user may take to compare the SAS before the pairing lapses.
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
@@ -212,9 +212,26 @@ impl Ble {
             .remove(peer);
     }
 
-    pub(crate) fn send(&self, peer_id: [u8; 8], frame: &Frame) -> bool {
+    pub(crate) fn try_send(&self, peer_id: [u8; 8], frame: &Frame) -> SendStatus {
         let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        matches!(sessions.get(&peer_id), Some(tx) if tx.try_send(frame.clone()).is_ok())
+        match sessions.get(&peer_id) {
+            Some(tx) => match tx.try_send(frame.clone()) {
+                Ok(()) => SendStatus::Sent,
+                Err(_) => SendStatus::Unavailable,
+            },
+            None => SendStatus::Absent,
+        }
+    }
+
+    pub(crate) async fn send_async(&self, peer_id: [u8; 8], frame: &Frame) -> bool {
+        let tx = {
+            let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(tx) = sessions.get(&peer_id) else {
+                return false;
+            };
+            tx.clone()
+        };
+        tx.send(frame.clone()).await.is_ok()
     }
 
     /// Delivers the user's SAS decision to the task that owns the session.
@@ -486,6 +503,7 @@ fn hex_of(id: [u8; 8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xtrans_proto::msg::Message;
 
     /// A link is only torn down by a disconnect when no session rides on it.
     #[tokio::test]
@@ -510,6 +528,30 @@ mod tests {
         ble.sessions.lock().unwrap().clear();
         ble.disconnected("AA:BB");
         assert!(ble.links.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn async_send_waits_for_queue_capacity() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ble = Ble::bare(dir.path());
+        let (session_tx, mut session_rx) = mpsc::channel(1);
+        ble.sessions.lock().unwrap().insert([7; 8], session_tx);
+        let frame = Frame::new(xtrans_proto::msg::Ping::TYPE, Vec::new());
+
+        assert_eq!(ble.try_send([7; 8], &frame), SendStatus::Sent);
+        assert_eq!(ble.try_send([7; 8], &frame), SendStatus::Unavailable);
+        assert_eq!(ble.try_send([8; 8], &frame), SendStatus::Absent);
+
+        let sender = Arc::new(ble);
+        let pending_sender = sender.clone();
+        let pending = tokio::spawn(async move { pending_sender.send_async([7; 8], &frame).await });
+        tokio::task::yield_now().await;
+        assert!(!pending.is_finished(), "bounded queue applies backpressure");
+        session_rx.recv().await.expect("queued frame");
+        assert!(
+            pending.await.expect("send task"),
+            "queued after capacity returned"
+        );
     }
 
     /// A link that never carried a session goes away with its connection.

@@ -190,10 +190,10 @@ impl RelayPoller {
         }
         match notify.kind {
             kind::CONTROL => {
-                let _ = self.control_tx.try_send(frame);
+                send_and_delete(&self.client, &notify, self.control_tx.clone(), frame).await;
             }
             kind::DATA => {
-                let _ = self.data_tx.try_send(frame);
+                send_and_delete(&self.client, &notify, self.data_tx.clone(), frame).await;
             }
             _ => {}
         }
@@ -208,7 +208,6 @@ async fn open_blob(
     notify: &xtrans_public::Notify,
 ) -> Result<Frame, Error> {
     let ciphertext = client.download(&notify.id).await?;
-    let _ = client.delete(&notify.id).await;
     let expires_at = notify.expires_at.unwrap_or_else(now_secs) as u64;
     // The sender predicts the server's expiry for the AAD; tolerate a one-second skew.
     let plaintext = cipher
@@ -217,6 +216,16 @@ async fn open_blob(
         .or_else(|_| cipher.decrypt(expires_at.saturating_sub(1), &ciphertext))
         .map_err(|_| Error::ClosedBlob)?;
     Frame::decode(&plaintext, MAX_FRAME).map_err(Error::from)
+}
+
+async fn send_and_delete(
+    client: &RelayClient,
+    notify: &xtrans_public::Notify,
+    sender: mpsc::Sender<Frame>,
+    frame: Frame,
+) {
+    let _ = sender.send(frame).await;
+    let _ = client.delete(&notify.id).await;
 }
 
 /// Daemon-wide mailbox poller that serves every relay session of this device.
@@ -284,6 +293,11 @@ impl RelayHub {
 
     /// Runs the mailbox loop until the stop sender is dropped.
     pub async fn run(self: Arc<Self>) {
+        self.clone().run_inner().await;
+        self.peers.lock().unwrap().clear();
+    }
+
+    async fn run_inner(self: Arc<Self>) {
         let stop = self.stop.lock().unwrap().take();
         let Some(mut stop) = stop else { return };
         let mut backoff = Duration::from_secs(1);
@@ -358,19 +372,27 @@ impl RelayHub {
             }
             Err(error) => return Err(error),
         };
-        let peers = self.peers.lock().unwrap();
-        let Some((_, route)) = peers.get(&peer_id) else {
-            return Ok(());
+        self.queue_frame(peer_id, notify, frame).await
+    }
+
+    async fn queue_frame(
+        &self,
+        peer_id: [u8; 8],
+        notify: &xtrans_public::Notify,
+        frame: Frame,
+    ) -> Result<(), Error> {
+        let sender = {
+            let peers = self.peers.lock().unwrap();
+            let Some((_, route)) = peers.get(&peer_id) else {
+                return Ok(());
+            };
+            match notify.kind {
+                kind::CONTROL => route.control_tx.clone(),
+                kind::DATA => route.data_tx.clone(),
+                _ => return Ok(()),
+            }
         };
-        match notify.kind {
-            kind::CONTROL => {
-                let _ = route.control_tx.try_send(frame);
-            }
-            kind::DATA => {
-                let _ = route.data_tx.try_send(frame);
-            }
-            _ => {}
-        }
+        send_and_delete(&self.client, notify, sender, frame).await;
         Ok(())
     }
 }
@@ -399,3 +421,6 @@ fn hex(id: [u8; 8]) -> String {
 }
 
 const MAX_FRAME: usize = xtrans_proto::consts::MAX_FRAME_LAN;
+
+#[cfg(test)]
+mod tests;

@@ -54,6 +54,7 @@ class Daemon:
         self.counter += 1
         request = {"v": 1, "id": self.counter, "method": method, "params": params}
         with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(5.0)
             client.connect(str(self.socket))
             client.sendall(json.dumps(request).encode() + b"\n")
             data = b""
@@ -106,9 +107,13 @@ def main() -> int:
     tmp = tmp_ctx.name if tmp_ctx else keep
     root = Path(tmp)
     root.mkdir(parents=True, exist_ok=True)
-    a = Daemon(root / "a")
-    b = Daemon(root / "b")
+    a = None
+    b = None
+    relay = None
+    relay_log = None
     try:
+        a = Daemon(root / "a")
+        b = Daemon(root / "b")
         state = a.call("get_state")
         assert state["daemon_running"], "daemon reports not running"
         assert state["device_id"].startswith("XT-"), state["device_id"]
@@ -184,7 +189,7 @@ def main() -> int:
         a.call("send_files", peer_id=req_a["peer_id"], paths=[str(big)])
         partial = wait_for(b, lambda s: [t for t in s["transfers"] if t["name"] == "big.bin" and 0 < t["bytes_done"] < t["size"]], "B partial receive", timeout=10.0)[1][0]
         inbox = root / "b" / "inbox"
-        candidates = list(inbox.glob("*.part"))
+        candidates = list(inbox.glob(".xtrans-*/data.part"))
         assert candidates, f"no .part file in {inbox}: {list(inbox.iterdir())}"
         b.kill()
         # QUIC idle timeout on the sender is 30 s, so the loss is detected within that bound.
@@ -282,12 +287,21 @@ def main() -> int:
             finally:
                 c.stop()
         finally:
-            relay.terminate()
-            relay.wait(timeout=5)
+            if relay is not None and relay.poll() is None:
+                relay.terminate()
+                try:
+                    relay.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    relay.kill()
+                    relay.wait(timeout=5)
+            if relay_log is not None:
+                relay_log.close()
         return 0
     finally:
-        a.stop()
-        b.stop()
+        if b is not None:
+            b.stop()
+        if a is not None:
+            a.stop()
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
 

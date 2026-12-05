@@ -6,6 +6,8 @@ import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.ParcelUuid
 import android.util.Log
 import uniffi.xtrans.MobileException
@@ -16,13 +18,15 @@ import java.util.concurrent.ConcurrentHashMap
 @SuppressLint("MissingPermission")
 class AndroidPlatformGattServer(private val context: Context) : PlatformGattServer {
     private val manager = context.getSystemService(BluetoothManager::class.java)
+    private val notifyLock = Any()
     private var server: BluetoothGattServer? = null
-    private var info = ByteArray(0)
+    @Volatile private var info = ByteArray(0)
     private val devices = ConcurrentHashMap<String, BluetoothDevice>()
     private val mtus = ConcurrentHashMap<String, Int>()
     /** One GATT write: the central's address, the channel (0 CTRL, 1 DATA, 2 CREDIT), the bytes, and the ATT MTU. */
     var onPacket: (String, Int, ByteArray, Int) -> Unit = { _, _, _, _ -> }
     var onDisconnect: (String) -> Unit = { _ -> }
+    var onError: (String) -> Unit = { }
 
     private val callback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
@@ -59,7 +63,11 @@ class AndroidPlatformGattServer(private val context: Context) : PlatformGattServ
             }
             if (channel != null) {
                 val mtu = mtus[device.address] ?: 23
-                runCatching { onPacket(device.address, channel, value, mtu) }
+                try {
+                    onPacket(device.address, channel, value, mtu)
+                } catch (error: Throwable) {
+                    onError("Bluetooth packet failed: ${error.message ?: error::class.simpleName}")
+                }
             }
             if (responseNeeded) server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
         }
@@ -67,12 +75,22 @@ class AndroidPlatformGattServer(private val context: Context) : PlatformGattServ
         override fun onDescriptorWriteRequest(device: BluetoothDevice, requestId: Int, descriptor: BluetoothGattDescriptor, preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray) {
             if (responseNeeded) server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
         }
+
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                onError("Bluetooth notification to peer ${device.address.take(12)} failed: $status")
+            }
+        }
     }
 
     override fun start(infoCbor: ByteArray) {
         if (server != null) throw MobileException.Busy()
-        info = infoCbor
-        val gatt = manager.openGattServer(context, callback)
+        val manager = manager ?: return
+        val adapter = manager.adapter ?: return
+        if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE) || !adapter.isEnabled) return
+        val advertiser = adapter.bluetoothLeAdvertiser ?: return
+        info = infoCbor.copyOf()
+        val gatt = runCatching { manager.openGattServer(context, callback) }.getOrNull() ?: return
         val service = BluetoothGattService(SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
         service.addCharacteristic(BluetoothGattCharacteristic(INFO, BluetoothGattCharacteristic.PROPERTY_READ, BluetoothGattCharacteristic.PERMISSION_READ))
         service.addCharacteristic(characteristic(CTRL, BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_NOTIFY))
@@ -85,20 +103,23 @@ class AndroidPlatformGattServer(private val context: Context) : PlatformGattServ
         server = gatt
         val settings = AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED).setConnectable(true).build()
         val data = AdvertiseData.Builder().addServiceUuid(ParcelUuid(SERVICE)).setIncludeDeviceName(false).build()
-        manager.adapter.bluetoothLeAdvertiser?.startAdvertising(settings, data, advertiseCallback)
+        runCatching { advertiser.startAdvertising(settings, data, advertiseCallback) }.onFailure {
+            gatt.close()
+            server = null
+        }
     }
 
     override fun sendFragment(peerId: String, ctrl: Boolean, fragment: ByteArray) {
         val device = devices[peerId] ?: throw MobileException.InvalidInput("unknown Bluetooth peer")
         val gatt = server ?: throw MobileException.Io("GATT server is not running")
-        val characteristic = gatt.getService(SERVICE).getCharacteristic(if (ctrl) CTRL else DATA)
-            ?: throw MobileException.Io("xtrans GATT service is missing")
-        characteristic.value = fragment
+        val service = gatt.getService(SERVICE) ?: throw MobileException.Io("xtrans GATT service is missing")
+        val characteristic = service.getCharacteristic(if (ctrl) CTRL else DATA)
+            ?: throw MobileException.Io("xtrans GATT characteristic is missing")
         // Android rejects a notification above ATT_MTU - 3; the fragmenter on the Rust
         // side is sized from the same value, so a mismatch is a bug to expose, not absorb.
         val mtu = mtus[peerId] ?: 23
         if (fragment.size > mtu - 3) throw MobileException.Io("fragment ${fragment.size} bytes exceeds MTU $mtu")
-        if (!gatt.notifyCharacteristicChanged(device, characteristic, false)) throw MobileException.Io("GATT notification queue is full")
+        notify(device, characteristic, fragment)
     }
 
     override fun disconnect(peerId: String) {
@@ -107,14 +128,29 @@ class AndroidPlatformGattServer(private val context: Context) : PlatformGattServ
     }
 
     override fun notifyCredit(peerId: String, credits: UShort) {
-        val device = devices[peerId] ?: return
-        val characteristic = server?.getService(SERVICE)?.getCharacteristic(CREDIT) ?: return
-        characteristic.value = byteArrayOf((credits.toInt() shr 8).toByte(), credits.toByte())
-        server?.notifyCharacteristicChanged(device, characteristic, false)
+        val device = devices[peerId] ?: throw MobileException.InvalidInput("unknown Bluetooth peer")
+        val gatt = server ?: throw MobileException.Io("GATT server is not running")
+        val service = gatt.getService(SERVICE) ?: throw MobileException.Io("xtrans GATT service is missing")
+        val characteristic = service.getCharacteristic(CREDIT)
+            ?: throw MobileException.Io("xtrans GATT credit characteristic is missing")
+        notify(device, characteristic, byteArrayOf((credits.toInt() shr 8).toByte(), credits.toByte()))
+    }
+
+    private fun notify(device: BluetoothDevice, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+        val gatt = server ?: throw MobileException.Io("GATT server is not running")
+        if (Build.VERSION.SDK_INT >= 33) {
+            // The API33 overload carries its own value, so peers cannot race on characteristic.value.
+            gatt.notifyCharacteristicChanged(device, characteristic, false, value)
+        } else synchronized(notifyLock) {
+            characteristic.value = value
+            if (!gatt.notifyCharacteristicChanged(device, characteristic, false)) {
+                throw MobileException.Io("GATT notification queue is full")
+            }
+        }
     }
 
     override fun stop() {
-        runCatching { manager.adapter.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback) }
+        runCatching { manager?.adapter?.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback) }
         server?.close()
         server = null
         devices.clear()
@@ -125,6 +161,7 @@ class AndroidPlatformGattServer(private val context: Context) : PlatformGattServ
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartFailure(errorCode: Int) {
             Log.w(TAG, "advertising failed: $errorCode")
+            onError("Bluetooth advertising failed: $errorCode")
         }
 
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {

@@ -23,6 +23,13 @@ use xtrans_proto::msg::Message as _;
 
 use crate::MobileError;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SendStatus {
+    Sent,
+    Absent,
+    Unavailable,
+}
+
 pub(crate) enum LanEvent {
     /// The `XX` handshake finished; the engine must show the SAS.
     Pairing(PairingRequest),
@@ -378,13 +385,24 @@ impl Lan {
         &self.profile
     }
 
-    pub(crate) fn send(&self, peer_id: &str, frame: &Frame) -> bool {
+    pub(crate) fn sender(&self, peer_id: &str) -> Option<mpsc::Sender<Frame>> {
+        let id = hex16(peer_id)?;
+        match self.peers.get(&id) {
+            Some(Peer::Connected(tx)) => Some(tx.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn try_send(&self, peer_id: &str, frame: &Frame) -> SendStatus {
         let Some(id) = hex16(peer_id) else {
-            return false;
+            return SendStatus::Absent;
         };
         match self.peers.get(&id) {
-            Some(Peer::Connected(tx)) => tx.try_send(frame.clone()).is_ok(),
-            _ => false,
+            Some(Peer::Connected(tx)) => match tx.try_send(frame.clone()) {
+                Ok(()) => SendStatus::Sent,
+                Err(_) => SendStatus::Unavailable,
+            },
+            _ => SendStatus::Absent,
         }
     }
 }

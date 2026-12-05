@@ -99,6 +99,10 @@ pub enum NetEvent {
         peer: [u8; 8],
         reason: String,
     },
+    /// A user-visible network notice.
+    Notice {
+        message: String,
+    },
     /// A routing decision for an outbound object, for the routing log.
     Routed(xtrans_routing::RoutingDecision),
     PairingRequested {
@@ -109,6 +113,10 @@ pub enum NetEvent {
     /// A rendezvous pairing could not start or complete its handshake.
     PairingFailed {
         reason: String,
+    },
+    /// A pending rendezvous request expired before a decision.
+    PairingExpired {
+        peer: [u8; 8],
     },
     /// Send `outbox` to `peer` over the relay session; used by tasks that
     /// have no session of their own.
@@ -337,8 +345,12 @@ pub struct NetConfig {
     pub auto_accept: bool,
     /// Shared desktop clipboard so inbound items land on the local machine.
     pub clipboard: Option<Arc<tokio::sync::Mutex<xtrans_clip::DesktopClipboard>>>,
+    /// Whether clipboard reception is enabled.
+    pub clipboard_enabled: bool,
     /// Relay base URL; enables the fallback transport for offline trusted peers.
     pub relay_url: Option<String>,
+    /// Bearer token for an authenticated relay.
+    pub relay_token: Option<String>,
     /// Transport lock from settings: `auto`, `lan`, `direct`, `relay`, or `ble`.
     pub routing_lock: Option<String>,
     /// Hysteresis from settings, in score points.
@@ -355,8 +367,12 @@ pub struct NetConfig {
 pub struct RuntimeSettings {
     pub transfer_dir: PathBuf,
     pub auto_accept: bool,
+    /// Whether inbound clipboard items are accepted.
+    pub clipboard_enabled: bool,
     /// Current relay base URL; `None` disables the fallback transport.
     pub relay_url: Option<String>,
+    /// Bearer token for the current relay.
+    pub relay_token: Option<String>,
     /// Transport the user locked, if any.
     pub transport_lock: Option<xtrans_routing::Transport>,
     /// True when the user chose "direct": local links only, no relay or BLE.
@@ -400,7 +416,9 @@ pub async fn run(
         settings: Arc::new(std::sync::RwLock::new(RuntimeSettings {
             transfer_dir: config.transfer_dir,
             auto_accept: config.auto_accept,
+            clipboard_enabled: config.clipboard_enabled,
             relay_url: config.relay_url.clone(),
+            relay_token: config.relay_token.clone(),
             transport_lock: config
                 .routing_lock
                 .as_deref()
@@ -435,9 +453,13 @@ pub async fn run(
     let mut redial = tokio::time::interval(REDIAL_INTERVAL);
     redial.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     redial.tick().await;
+    let mut pairing_prune = tokio::time::interval(Duration::from_secs(30));
+    pairing_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    pairing_prune.tick().await;
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
+            _ = pairing_prune.tick() => crate::rendezvous::prune_pending(&ctx).await,
             _ = redial.tick() => {
                 let due: Vec<(xtrans_lan::TrustedPeer, SocketAddr)> = ctx
                     .lan_addresses
@@ -519,12 +541,18 @@ pub async fn run(
                 let Some(command) = command else { break };
                 match command {
                     Command::UpdateSettings(settings) => {
-                        let previous_url = ctx.settings.read().unwrap().relay_url.clone();
+                        let previous = {
+                            let settings = ctx.settings.read().unwrap();
+                            (settings.relay_url.clone(), settings.relay_token.clone())
+                        };
                         *ctx.settings.write().unwrap() = settings;
-                        let relay_url = ctx.settings.read().unwrap().relay_url.clone();
+                        let (relay_url, relay_token) = {
+                            let settings = ctx.settings.read().unwrap();
+                            (settings.relay_url.clone(), settings.relay_token.clone())
+                        };
                         let lock = ctx.settings.read().unwrap().transport_lock;
                         ctx.router.lock().unwrap().set_lock(lock);
-                        if relay_url != previous_url {
+                        if (relay_url.clone(), relay_token) != previous {
                             match relay_url {
                                 Some(url) => start_relay(&ctx, &inboxes, &url).await,
                                 None => stop_relay(&ctx),
@@ -535,6 +563,7 @@ pub async fn run(
                         tokio::spawn(crate::rendezvous::pair(ctx.clone(), relay_url, code));
                     }
                     Command::PairDecision { peer_id, accept } => {
+                        crate::rendezvous::prune_pending(&ctx).await;
                         if let Some(pending) = ctx.pending_rendezvous.lock().await.remove(&peer_id) {
                             crate::rendezvous::finish(&ctx, pending, accept);
                             let relay_url = ctx.settings.read().unwrap().relay_url.clone();
@@ -882,7 +911,8 @@ fn peers_first(inboxes: &Inbox, id: [u8; 8]) -> Option<xtrans_routing::Transport
 
 /// Starts the relay hub for `url`, replacing any hub that is already running.
 async fn start_relay(ctx: &Ctx, inboxes: &Inbox, url: &str) {
-    let client = match RelayClient::new(url, None) {
+    let token = ctx.settings.read().unwrap().relay_token.clone();
+    let client = match RelayClient::new(url, token) {
         Ok(client) => Arc::new(client),
         Err(error) => {
             tracing::warn!(%error, relay = %url, "relay client setup failed; relay transport disabled");
@@ -1177,6 +1207,19 @@ async fn receive_clip_push<S: PeerSession>(
     engine: &mut Engine,
     frame: Frame,
 ) -> Result<(), xtrans_lan::Error> {
+    let push: ClipPush = msg::decode(&frame.body)?;
+    if !ctx.settings.read().unwrap().clipboard_enabled || ctx.clipboard.is_none() {
+        let ack = ClipAck {
+            req: push.req,
+            item_id: push.item_id,
+            status: xtrans_engine::clipboard::CLIP_REJECTED,
+        };
+        Control(session)
+            .send(&Frame::new(ClipAck::TYPE, msg::encode(&ack)?))
+            .await
+            .map_err(engine_error)?;
+        return Ok(());
+    }
     let Some(clipboard) = ctx.clipboard.clone() else {
         return Ok(());
     };
@@ -1221,7 +1264,7 @@ async fn receive_clip_blob<S: PeerSession>(
     offer: TransferOffer,
     item_id: Option<[u8; 16]>,
 ) -> Result<(), xtrans_lan::Error> {
-    if ctx.clipboard.is_none() {
+    if !ctx.settings.read().unwrap().clipboard_enabled || ctx.clipboard.is_none() {
         Control(session)
             .send(&Frame::new(
                 TransferReject::TYPE,
@@ -1369,6 +1412,25 @@ async fn handle_frame<S: PeerSession>(
             if offer.kind == TRANSFER_KIND_CLIP_BLOB {
                 let item_id = offer.item_id;
                 return receive_clip_blob(ctx, session, engine, deferred, offer, item_id).await;
+            }
+            if let Some((_, accept)) = pending.as_ref() {
+                if accept.tid == tid {
+                    Control(session)
+                        .send(&Frame::new(TransferAccept::TYPE, msg::encode(accept)?))
+                        .await
+                        .map_err(engine_error)?;
+                } else {
+                    let reject = TransferReject {
+                        req: offer.req,
+                        tid,
+                        reason: 2,
+                    };
+                    Control(session)
+                        .send(&Frame::new(TransferReject::TYPE, msg::encode(&reject)?))
+                        .await
+                        .map_err(engine_error)?;
+                }
+                return Ok(());
             }
             let (receiver, accept) =
                 Receiver::open(offer, session.peer_id(), &settings.transfer_dir)
@@ -1540,6 +1602,12 @@ async fn send_files<S: PeerSession>(
     resume: Option<u64>,
     paths: Vec<PathBuf>,
 ) -> Result<(), xtrans_lan::Error> {
+    if paths.len() != 1 {
+        let _ = ctx.events.try_send(NetEvent::Notice {
+            message: "Select one file at a time; multi-file sends are not supported yet.".into(),
+        });
+        return Ok(());
+    }
     if let Some(active) = lease.lock().await.as_ref() {
         // The same transfer can be offered again while it is already running:
         // every transport that comes up for the peer triggers a resume. That is
@@ -1703,6 +1771,7 @@ async fn handle_outbound_reply<S: PeerSession>(
         return Ok(());
     }
     let accept: TransferAccept = msg::decode(&frame.body)?;
+    let tid = accept.tid;
     let peer_id = session.peer_id();
     // The transfer streams from the lease, one batch at a time, so a session
     // that takes the transfer over finds it there between batches.
@@ -1716,6 +1785,12 @@ async fn handle_outbound_reply<S: PeerSession>(
         }
         out.sender.resume(accept).map_err(engine_error)?
     };
+    tracing::debug!(
+        tid,
+        transport = session.transport(),
+        remaining_chunks = batch.len(),
+        "resuming outbound transfer"
+    );
     let mut data = session.open_data(false).await?;
     let result = loop {
         // A session over a better link replaced the lease in the shared

@@ -7,7 +7,7 @@ use std::time::Duration;
 use xtrans_core::identity::Identity;
 use xtrans_proto::msg::Platform;
 use xtrans_proto::{
-    consts::{Caps, transport},
+    consts::{Caps, MAX_FRAME_BLE, transport},
     msg::{self, Message as _, Ping, Pong},
 };
 use xtrans_session::{ByteStream, HelloProfile, IoByteStream, SessionCore};
@@ -69,6 +69,48 @@ async fn paired() -> (SessionCore, SessionCore, Identity, Identity) {
     .await
     .unwrap();
     (a, b, identity_a, identity_b)
+}
+
+#[tokio::test]
+async fn oversized_frame_is_rejected_before_chunking() {
+    let identity_a = Identity::generate();
+    let identity_b = Identity::generate();
+    let (stream_a, stream_b) = ends();
+    let (a, b) = tokio::join!(
+        SessionCore::pair_initiator(
+            stream_a,
+            &identity_a,
+            transport::BLE,
+            identity_b.device_id(),
+            Vec::new()
+        ),
+        SessionCore::pair_responder(
+            stream_b,
+            &identity_b,
+            transport::BLE,
+            identity_a.device_id(),
+            Vec::new()
+        ),
+    );
+    let (mut a, _) = a.unwrap();
+    let (mut b, _) = b.unwrap();
+    let (profile_a, profile_b) = (profile("a"), profile("b"));
+    tokio::time::timeout(TIMEOUT, async {
+        let (hello_a, hello_b) = tokio::join!(
+            a.exchange_hello(&identity_a, &profile_a),
+            b.exchange_hello(&identity_b, &profile_b)
+        );
+        hello_a.unwrap();
+        hello_b.unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        a.send_message(0x20, &vec![0; MAX_FRAME_BLE + 1]).await,
+        Err(xtrans_session::SessionError::Protocol(
+            xtrans_proto::error::ProtocolError::FrameTooLarge(_)
+        ))
+    ));
 }
 
 #[tokio::test]

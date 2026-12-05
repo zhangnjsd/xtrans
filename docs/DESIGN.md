@@ -293,7 +293,7 @@ Sender sends TransferEnd with sha_actual ───▶ Receiver verifies → writ
 
 - `chunk_size = clamp(next_pow2(size/1024), 16 KiB, 4 MiB)`; BLE fixes this at 512 B as the protocol chunk, then fragments by MTU.
 - Verification: For ≤ 4096 chunks, `Offer` inlines each chunk's `blake3`, using 32B×n and at most 128 KiB of metadata. For more chunks, use only whole-file BLAKE3; during resume, recompute the hash tree for locally available chunks.
-- Resume: `have_bitmap` uses one bit per chunk. Create `*.part` and sidecar `*.xtmeta` before writing to disk, recording tid, sha, chunk_size, and bitmap so recovery survives a process crash. Rename atomically on completion.
+- Resume: `have_bitmap` uses one bit per chunk. Create `.xtrans-<tid>/data.part` and `.xtrans-<tid>/resume.xtmeta` before writing to disk, recording tid, sha, chunk_size, and bitmap so recovery survives a process crash. Commit without replacing an existing destination.
 
 ### 8.3 Concurrency and Backpressure
 
@@ -316,7 +316,7 @@ Default to `~/Downloads/xtrans/`. Rename collisions automatically to `name (1).e
   trust.json           Trust store, consolidated into SQLite in v1
   xtrans.db            SQLite metadata: peers / items / transfers / routing_log
   blobs/ab/<sha256>    Content-addressed content files
-  incoming/*.part      Incomplete incoming transfers
+  ~/Downloads/xtrans/.xtrans-<tid>/   Incomplete incoming transfers
 ```
 
 Tables:
@@ -401,7 +401,7 @@ interface PlatformGattServer{ fun start(service: XtransGatt); fun notify(credits
 ### 11.3 Android Requirements
 
 - Permissions: Request `BLUETOOTH_SCAN/CONNECT/ADVERTISE` at runtime from API 31 onward; `ACCESS_FINE_LOCATION` supports BLE scanning on API 30 and below. Also require `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `CHANGE_WIFI_STATE`, `NEARBY_WIFI_DEVICES` (API 33+), `POST_NOTIFICATIONS`, and `FOREGROUND_SERVICE`, declaring a dataSync or connectedDevice foreground service type.
-- Clipboard: Android 10+ allows clipboard reads only by foreground apps and the default input method. Read only while the app is foregrounded or when a foreground service is running and the user has explicitly enabled "Clipboard monitoring." Product text must describe this as a platform restriction, not a product defect.
+- Clipboard: Android 10+ allows clipboard reads only by foreground apps and the default input method. A foreground service does not remove that restriction. Read only while the app is foregrounded, through user-initiated text actions, or through an authorized Shizuku shell identity. Product text must describe this as a platform restriction, not a product defect.
 - Foreground service: Persistent notification "xtrans is syncing." The `dataSync` type requires the Android 15 quota explanation.
 - Power saving: BLE advertising stops under Doze, so provide "Keep connected" whitelist guidance. Use `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` cautiously and guide users to manual settings only.
 

@@ -9,7 +9,7 @@ The workspace version in the root `Cargo.toml` is the only release version:
 version = "0.1.0"
 ```
 
-Every package inherits this value. The workflow reads it with Python's `tomllib`, then names the archive and checksum with that version.
+Every Cargo package and the Android `versionName` inherit this value. The workflow reads it with Python's `tomllib`, then names the archive and checksum with that version.
 
 ## GitHub Actions
 
@@ -17,7 +17,7 @@ The workflow in `.github/workflows/release.yml` runs on pushes to `master` or `m
 
 1. Check formatting, clippy warnings, and the workspace tests.
 2. Build `xtransd`, `xtrans-relay`, and `xtrans-relay-token` in release mode.
-3. Package the binaries with `install.sh` and the systemd unit files.
+3. Package the binaries with `install.sh`, the systemd unit files, documentation, and the license.
 4. Upload `xtrans-<version>-x86_64-unknown-linux-gnu.tar.gz` and its `.sha256` file as workflow artifacts.
 
 The workflow does not create a GitHub Release and does not publish the archive to a repository. Artifacts remain attached to the workflow run for 14 days.
@@ -43,7 +43,9 @@ The installer requires a running systemd user manager and a graphical session. I
 
 The installer stops an existing xtransd process before replacing the binary, imports the current graphical environment into the user manager, and enables and starts `xtransd.service`. Existing configuration, identity, trust records, and transfer history under `~/.local/share/xtrans` are preserved.
 
-The service starts after `graphical-session.target` and runs without `--headless`, so the tray remains available. The wrapper locates the Wayland socket, X11 display, and session bus when the user manager did not inherit them.
+The service starts after `graphical-session.target` and runs without `--headless`, so the tray remains available. The wrapper locates the Wayland socket, X11 display, and session bus when the user manager did not inherit them or inherited stale values.
+
+If the configured relay requires authentication, export `XTRANS_RELAY_TOKEN` before running the installer. The installer imports it into the user manager; the daemon reads it from the environment and never stores it in `config.toml`.
 
 ## Service commands
 
@@ -54,7 +56,7 @@ systemctl --user stop xtransd.service
 journalctl --user -u xtransd.service -f
 ```
 
-To reinstall without starting the service immediately, set `XTRANS_NO_START=1` when running `./install.sh`.
+To install and enable the service without starting it immediately, set `XTRANS_NO_START=1` when running `./install.sh`.
 
 ## Install from a source checkout
 

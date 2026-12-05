@@ -2,15 +2,18 @@
 //! The wire format is one JSON object per line.
 
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
 use std::{
     io,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::{RwLock, mpsc, watch},
+    time::{Duration, timeout},
 };
 
 pub const IPC_VERSION: u32 = 1;
@@ -255,6 +258,14 @@ pub fn socket_path() -> PathBuf {
 }
 
 #[cfg(unix)]
+const LOCK_EX: i32 = 2;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+}
+
+#[cfg(unix)]
 unsafe fn libc_getuid() -> u32 {
     unsafe extern "C" {
         fn getuid() -> u32;
@@ -263,17 +274,34 @@ unsafe fn libc_getuid() -> u32 {
     unsafe { getuid() }
 }
 
+#[cfg(unix)]
+async fn lock_socket_directory(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    tokio::task::spawn_blocking(move || -> io::Result<std::fs::File> {
+        let directory = std::fs::File::open(parent)?;
+        loop {
+            if unsafe { flock(directory.as_raw_fd(), LOCK_EX) } == 0 {
+                return Ok(directory);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
 /// Serves newline-delimited JSON until the process shuts down.
 pub async fn serve(path: &Path, service: IpcService) -> io::Result<()> {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let listener = UnixListener::bind(path)?;
+    let listener = bind_listener(path).await?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -291,14 +319,93 @@ pub async fn serve(path: &Path, service: IpcService) -> io::Result<()> {
     }
 }
 
+async fn bind_listener(path: &Path) -> io::Result<UnixListener> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    // Serialize startup checks and removal across concurrent daemons.
+    #[cfg(unix)]
+    let _socket_directory_lock = lock_socket_directory(path).await?;
+    let existing = match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(existing) = existing {
+        if !existing.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPC path exists and is not a socket",
+            ));
+        }
+        match timeout(Duration::from_secs(1), UnixStream::connect(path)).await {
+            Ok(Ok(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "another daemon is listening on the IPC socket",
+                ));
+            }
+            Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                let current = match std::fs::symlink_metadata(path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return UnixListener::bind(path);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if !same_socket(&existing, &current) {
+                    let kind = if current.file_type().is_socket() {
+                        io::ErrorKind::AddrInUse
+                    } else {
+                        io::ErrorKind::InvalidInput
+                    };
+                    return Err(io::Error::new(kind, "IPC socket changed during startup"));
+                }
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(Err(error)) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("cannot probe existing IPC socket: {error}"),
+                ));
+            }
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out probing existing IPC socket",
+                ));
+            }
+        }
+    }
+    UnixListener::bind(path)
+}
+
+#[cfg(unix)]
+fn same_socket(first: &std::fs::Metadata, second: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    second.file_type().is_socket() && first.dev() == second.dev() && first.ino() == second.ino()
+}
+
 async fn handle_connection(stream: UnixStream, service: IpcService) -> io::Result<()> {
     let (read, mut write) = stream.into_split();
-    let mut lines = BufReader::new(read).lines();
-    while let Some(line) = lines.next_line().await? {
-        if line.len() > MAX_IPC_LINE {
-            write_all(&mut write, &Response::error(0, "request exceeds 64 KiB")).await?;
-            continue;
-        }
+    let mut reader = BufReader::new(read);
+    loop {
+        let line = match read_request_line(&mut reader).await? {
+            RequestLine::Eof => return Ok(()),
+            RequestLine::Overflow => {
+                write_all(&mut write, &Response::error(0, "request exceeds 64 KiB")).await?;
+                return Ok(());
+            }
+            RequestLine::Line(line) => line,
+        };
         let response = match serde_json::from_str::<Request>(&line) {
             Ok(request) if request.v != IPC_VERSION => {
                 Response::error(request.id, format!("unsupported IPC version {}", request.v))
@@ -308,7 +415,39 @@ async fn handle_connection(stream: UnixStream, service: IpcService) -> io::Resul
         };
         write_all(&mut write, &response).await?;
     }
-    Ok(())
+}
+
+enum RequestLine {
+    Eof,
+    Line(String),
+    Overflow,
+}
+
+async fn read_request_line<R>(reader: &mut R) -> io::Result<RequestLine>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut bytes = Vec::new();
+    let limit = MAX_IPC_LINE + 2;
+    let read = AsyncReadExt::take(&mut *reader, limit as u64)
+        .read_until(b'\n', &mut bytes)
+        .await?;
+    if read == 0 {
+        return Ok(RequestLine::Eof);
+    }
+    let newline = bytes.last() == Some(&b'\n');
+    if newline {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    if bytes.len() > MAX_IPC_LINE || (!newline && read == limit) {
+        return Ok(RequestLine::Overflow);
+    }
+    let line = String::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(RequestLine::Line(line))
 }
 
 async fn write_all(
@@ -428,6 +567,30 @@ fn parse<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir()
+                .join(format!("xtrans-ipc-test-{}-{label}", std::process::id()));
+            let path = path.with_extension(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn socket(&self) -> PathBuf {
+            self.0.join("ipc.sock")
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn commands_match_the_public_json_contract() {
@@ -436,5 +599,129 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(command, IpcCommand::SendFiles { .. }));
+    }
+
+    #[tokio::test]
+    async fn refuses_non_socket_paths_without_removing_them() {
+        let dir = TestDir::new("regular");
+        let path = dir.socket();
+        std::fs::write(&path, b"keep").unwrap();
+
+        let error = bind_listener(&path).await.unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn refuses_symlink_paths_without_removing_them() {
+        let dir = TestDir::new("symlink");
+        let target = dir.0.join("target");
+        let path = dir.socket();
+        std::fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let error = bind_listener(&path).await.unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_live_socket_without_replacing_it() {
+        let dir = TestDir::new("live");
+        let path = dir.socket();
+        let listener = UnixListener::bind(&path).unwrap();
+
+        let error = bind_listener(&path).await.unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(UnixStream::connect(&path).await.is_ok());
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn replaces_a_stale_socket() {
+        let dir = TestDir::new("stale");
+        let path = dir.socket();
+        let stale = UnixListener::bind(&path).unwrap();
+        drop(stale);
+
+        let listener = bind_listener(&path).await.unwrap();
+
+        assert!(UnixStream::connect(&path).await.is_ok());
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn concurrent_startups_do_not_replace_a_live_socket() {
+        let dir = TestDir::new("concurrent");
+        let path = dir.socket();
+        let stale = UnixListener::bind(&path).unwrap();
+        drop(stale);
+
+        let (first, second) = tokio::join!(bind_listener(&path), bind_listener(&path));
+        let (listener, error) = match (first, second) {
+            (Ok(listener), Err(error)) | (Err(error), Ok(listener)) => (listener, error),
+            _ => panic!("expected exactly one successful bind"),
+        };
+
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(UnixStream::connect(&path).await.is_ok());
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn rejects_an_oversized_request_and_closes_the_connection() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (commands, mut receiver) = mpsc::channel(1);
+        let (service, _) = IpcService::new(UiSnapshot::default(), commands);
+        let task = tokio::spawn(handle_connection(server, service));
+        let (read, mut write) = client.into_split();
+        let mut request = vec![b' '; MAX_IPC_LINE + 1];
+        request.push(b'\n');
+        request
+            .extend_from_slice(b"{\"v\":1,\"id\":7,\"method\":\"reload_config\",\"params\":{}}\n");
+        write.write_all(&request).await.unwrap();
+
+        let mut responses = BufReader::new(read).lines();
+        let response = responses.next_line().await.unwrap().unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["error"], "request exceeds 64 KiB");
+        assert!(responses.next_line().await.unwrap().is_none());
+        task.await.unwrap().unwrap();
+        assert!(receiver.try_recv().is_err());
+        drop(write);
+    }
+
+    #[tokio::test]
+    async fn accepts_a_maximum_sized_crlf_request() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (commands, mut receiver) = mpsc::channel(1);
+        let (service, _) = IpcService::new(UiSnapshot::default(), commands);
+        let task = tokio::spawn(handle_connection(server, service));
+        let (read, mut write) = client.into_split();
+        let mut request = br#"{"v":1,"id":9,"method":"reload_config","params":{}}"#.to_vec();
+        request.resize(MAX_IPC_LINE, b' ');
+        request.extend_from_slice(b"\r\n");
+        write.write_all(&request).await.unwrap();
+        drop(write);
+
+        let mut responses = BufReader::new(read).lines();
+        let response = responses.next_line().await.unwrap().unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["id"], 9);
+        assert_eq!(response["result"]["accepted"], true);
+        task.await.unwrap().unwrap();
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            IpcCommand::ReloadConfig
+        ));
     }
 }
