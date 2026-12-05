@@ -37,6 +37,8 @@ class XtransRuntime(context: Context) {
     val peers: StateFlow<Map<String, String>> = _peers.asStateFlow()
     private val _receiveDirectoryAvailable = MutableStateFlow(false)
     val receiveDirectoryAvailable: StateFlow<Boolean> = _receiveDirectoryAvailable.asStateFlow()
+    private val _receiveDirectoryLabel = MutableStateFlow("Download/xtrans")
+    val receiveDirectoryLabel: StateFlow<String> = _receiveDirectoryLabel.asStateFlow()
     private val _sharedOffer = MutableStateFlow<FileOffer?>(null)
     val sharedOffer: StateFlow<FileOffer?> = _sharedOffer.asStateFlow()
     private val listener = object : MobileEventListener {
@@ -196,6 +198,7 @@ class XtransRuntime(context: Context) {
     private suspend fun refreshReceiveDirectory() {
         files.refreshReceiveDirectory()
         _receiveDirectoryAvailable.value = files.hasReceiveDirectory()
+        _receiveDirectoryLabel.value = files.receiveDirectoryLabel()
     }
 
     fun selectReceiveDirectory(
@@ -207,6 +210,17 @@ class XtransRuntime(context: Context) {
         lifecycleMutex.withLock {
             files.selectReceiveDirectory(tree, grantFlags)
             _receiveDirectoryAvailable.value = files.hasReceiveDirectory()
+            _receiveDirectoryLabel.value = files.receiveDirectoryLabel()
+            applySettingsLocked()
+        }
+        withContext(Dispatchers.Main) { onResult() }
+    }
+
+    fun useDefaultReceiveDirectory(onResult: () -> Unit = {}, onError: (Throwable) -> Unit = {}) = launchSafe(onError) {
+        lifecycleMutex.withLock {
+            files.useDefaultReceiveDirectory()
+            _receiveDirectoryAvailable.value = files.hasReceiveDirectory()
+            _receiveDirectoryLabel.value = files.receiveDirectoryLabel()
             applySettingsLocked()
         }
         withContext(Dispatchers.Main) { onResult() }

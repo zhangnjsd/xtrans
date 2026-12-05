@@ -36,10 +36,10 @@ XTRANS_BINDINGS_ONLY=1 bash android-native/build-bindings.sh release
 
 ## Integration
 
-- `XtransApplication` owns one `XtransRuntime`; `XtransService` owns foreground lifecycle. Grant nearby-device, Wi-Fi, and notification permissions before starting the service, and exempt the app from battery restrictions when persistent background operation is needed.
+- `XtransApplication` owns one `XtransRuntime`; `XtransService` owns foreground lifecycle. The first launch requests nearby-device, Wi-Fi, and notification permissions. If Shizuku is running, the app also requests its background-clipboard permission. Exempt the app from battery restrictions when persistent background operation is needed.
 - Android 10+ restricts clipboard reads to focused apps and the default input method. The app polls while allowed and provides `PROCESS_TEXT` and share-sheet entry points. With Shizuku running and authorized, clipboard reads and text writes also work in the background.
 - `ACTION_SEND` accepts any single document MIME type. The picker uses `ACTION_OPEN_DOCUMENT`; persistable URI permissions and `ContentResolver` streams avoid broad storage permissions.
-- Choose a receive folder with `ACTION_OPEN_DOCUMENT_TREE`. Without a chosen folder, received files are kept in app-private `files/incoming`.
+- Received files are saved to `Download/xtrans` by default. Android 10+ uses `MediaStore`, while older versions require the storage permission. `ACTION_OPEN_DOCUMENT_TREE` selects a custom folder and the app verifies persistent write access before enabling it.
 - Rust owns BLE fragmentation, reassembly, credit flow control, and session encryption. Kotlin forwards raw GATT writes and notifications.
 - NSD supplies discovered peers. The mobile engine connects through QUIC using the shared LAN session implementation.
 - File offers are accepted automatically only when the auto-receive switch is enabled; otherwise the UI asks before streaming begins.

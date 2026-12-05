@@ -1,9 +1,12 @@
 package org.xtrans.core
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
 import uniffi.xtrans.FileOffer
@@ -17,7 +20,7 @@ class AndroidPlatformFileStore(private val context: Context) : PlatformFileStore
     private val incomingDirectory by lazy { context.filesDir.resolve("incoming").apply { mkdirs() } }
 
     fun offer(uri: Uri, grantFlags: Int): FileOffer {
-        persistIfAllowed(uri, grantFlags)
+        persistDocumentGrant(uri, grantFlags)
         var name = "file"
         var size = -1L
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
@@ -40,7 +43,14 @@ class AndroidPlatformFileStore(private val context: Context) : PlatformFileStore
         return tree
     }
 
-    fun hasReceiveDirectory(): Boolean = receiveTree != null
+    fun hasReceiveDirectory(): Boolean = receiveTree != null || defaultDownloadAvailable()
+
+    fun receiveDirectoryLabel(): String = if (receiveTree == null) "Download/xtrans" else "selected folder"
+
+    fun useDefaultReceiveDirectory() {
+        retainOnly(null)
+        receiveTree = null
+    }
 
     override fun readChunk(path: String, offset: ULong, length: UInt): ByteArray {
         val uri = Uri.parse(path)
@@ -66,14 +76,9 @@ class AndroidPlatformFileStore(private val context: Context) : PlatformFileStore
 
     override fun commit(path: String, name: String) {
         val part = File(path)
-        val tree = receiveTree ?: throw MobileException.Io("no receive folder selected; completed file remains at ${part.absolutePath}")
         try {
-            val documentTree = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-            val destination = DocumentsContract.createDocument(context.contentResolver, documentTree, "application/octet-stream", name)
-                ?: throw MobileException.Io("cannot create received document; completed file remains at ${part.absolutePath}")
-            context.contentResolver.openOutputStream(destination, "wt")?.use { output ->
-                part.inputStream().use { it.copyTo(output) }
-            } ?: throw MobileException.Io("cannot write received document; completed file remains at ${part.absolutePath}")
+            val tree = receiveTree
+            if (tree != null) copyToTree(part, tree, name) else copyToDownload(part, name)
             if (!part.delete()) Log.w(TAG, "received file remains in incoming storage: ${part.absolutePath}")
         } catch (error: MobileException) {
             throw error
@@ -83,11 +88,76 @@ class AndroidPlatformFileStore(private val context: Context) : PlatformFileStore
     }
 
     fun selectReceiveDirectory(tree: Uri, grantFlags: Int) {
-        persistIfAllowed(tree, grantFlags)
+        if (!DocumentsContract.isTreeUri(tree)) throw MobileException.InvalidInput("selected URI is not a document tree")
+        if (grantFlags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION == 0) {
+            throw MobileException.Io("the selected folder does not support persistent access")
+        }
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        context.contentResolver.takePersistableUriPermission(tree, flags)
+        val persisted = context.contentResolver.persistedUriPermissions.any {
+            it.uri == tree && it.isReadPermission && it.isWritePermission
+        }
+        if (!persisted) throw MobileException.Io("the selected folder did not grant persistent write access")
+        retainOnly(tree)
         receiveTree = tree
     }
 
-    private fun persistIfAllowed(uri: Uri, grantFlags: Int) {
+    private fun retainOnly(keep: Uri?) {
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        context.contentResolver.persistedUriPermissions
+            .filter { DocumentsContract.isTreeUri(it.uri) && it.uri != keep }
+            .forEach {
+                runCatching { context.contentResolver.releasePersistableUriPermission(it.uri, flags) }
+                    .onFailure { error -> Log.w(TAG, "could not release old receive folder", error) }
+            }
+    }
+
+    private fun copyToTree(part: File, tree: Uri, name: String) {
+        val documentTree = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        val destination = DocumentsContract.createDocument(context.contentResolver, documentTree, "application/octet-stream", name)
+            ?: throw MobileException.Io("cannot create received document; completed file remains at ${part.absolutePath}")
+        context.contentResolver.openOutputStream(destination, "wt")?.use { output ->
+            part.inputStream().use { it.copyTo(output) }
+        } ?: throw MobileException.Io("cannot write received document; completed file remains at ${part.absolutePath}")
+    }
+
+    private fun copyToDownload(part: File, name: String) {
+        if (!defaultDownloadAvailable()) {
+            throw MobileException.Io("Download storage is unavailable; choose a receive folder")
+        }
+        copyToMediaStore(part, name)
+    }
+
+    private fun defaultDownloadAvailable(): Boolean =
+        Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED
+
+    private fun copyToMediaStore(part: File, name: String) {
+        val resolver = context.contentResolver
+        val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/xtrans")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val destination = resolver.insert(collection, values)
+            ?: throw MobileException.Io("cannot create received document in Download/xtrans")
+        try {
+            resolver.openOutputStream(destination, "w")?.use { output ->
+                part.inputStream().use { it.copyTo(output) }
+            } ?: throw MobileException.Io("cannot write received document in Download/xtrans")
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            if (resolver.update(destination, values, null, null) < 1) {
+                throw MobileException.Io("could not publish received document in Download/xtrans")
+            }
+        } catch (error: Throwable) {
+            runCatching { resolver.delete(destination, null, null) }
+            throw error
+        }
+    }
+
+    private fun persistDocumentGrant(uri: Uri, grantFlags: Int) {
         if (grantFlags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION == 0) return
         val flags = grantFlags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         if (flags == 0) return
