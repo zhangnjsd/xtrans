@@ -55,9 +55,8 @@ if [[ -z "$script_dir" || ! -f "$script_dir/packaging/systemd/xtransd.service" ]
         script_dir="$download_root/package"
     else
         command -v cargo >/dev/null 2>&1 || fail "cargo is required to build from source. Install Rust or set XTRANS_ARCHIVE_URL."
-        if command -v pkg-config >/dev/null 2>&1 && ! pkg-config --exists dbus-1; then
-            fail "The dbus development files are required. Install dbus-devel or libdbus-1-dev."
-        fi
+        command -v pkg-config >/dev/null 2>&1 || fail "pkg-config is required to build from source."
+        pkg-config --exists dbus-1 || fail "The dbus development files are required. Install dbus-devel or libdbus-1-dev."
         mkdir -p "$download_root/source"
         curl -fsSL "$repo_url/archive/$repo_ref.tar.gz" | tar -xz -C "$download_root/source" --strip-components=1
         script_dir="$download_root/source"
