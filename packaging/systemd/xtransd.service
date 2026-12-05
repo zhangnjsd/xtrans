@@ -1,0 +1,14 @@
+[Unit]
+Description=xtrans clipboard and file transfer daemon
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/libexec/xtransd-session
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=graphical-session.target

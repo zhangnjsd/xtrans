@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+
+runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_RUNTIME_DIR="$runtime_dir"
+
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "$runtime_dir/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus"
+fi
+
+if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    for socket in "$runtime_dir"/wayland-[0-9]*; do
+        if [ -S "$socket" ]; then
+            export WAYLAND_DISPLAY="${socket##*/}"
+            break
+        fi
+    done
+fi
+
+if [ -z "${DISPLAY:-}" ]; then
+    for socket in /tmp/.X11-unix/X[0-9]*; do
+        if [ -S "$socket" ]; then
+            export DISPLAY=":${socket##*/X}"
+            break
+        fi
+    done
+fi
+
+exec "$HOME/.local/bin/xtransd" "$@"

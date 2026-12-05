@@ -35,6 +35,17 @@ Release signing reads four environment variables; without `XTRANS_KEYSTORE` the 
 
 `just android-key` generates a 4096-bit RSA key valid for 100 years and prints the password once. The script refuses to overwrite an existing keystore. Keep the keystore and the password outside the repository; `.gitignore` excludes `android-native/*.keystore` and `*.jks`.
 
+## Install the desktop daemon
+
+After `just release`, run `./install.sh`. The installer places `xtransd` under `~/.local/bin`, installs a systemd user unit, and starts `xtransd.service`. The service runs without `--headless`, so the desktop tray remains available.
+
+```sh
+systemctl --user status xtransd.service
+journalctl --user -u xtransd.service -f
+```
+
+See [`RELEASE.md`](./docs/RELEASE.md) for artifact installation, service commands, and the GitHub Actions workflow.
+
 ## Documents
 
 | Document | Contents | Status |
@@ -42,5 +53,6 @@ Release signing reads four environment variables; without `XTRANS_KEYSTORE` the 
 | [`DESIGN.md`](./docs/DESIGN.md) | Product scope, layered architecture, crate layout, security model, four transports and public-network NAT traversal, routing engine, clipboard and file transfer logic, storage, desktop and Android design, testing strategy, and risks | v0.1 draft, pending review |
 | [`PROTOCOL.md`](./docs/PROTOCOL.md) | Wire protocol v1: framing, handshake, Noise sessions, all messages, BLE GATT, fragmentation and flow control, QUIC transport, NAT traversal signaling, transfer state machines and resume, relay HTTP API, compatibility rules, and constants reference | v0.1 draft |
 | [`ROADMAP.md`](./docs/ROADMAP.md) | Current state, target directory structure, dependency versions, M0 through M6 milestones and acceptance criteria, initial tasks, and DoD | v0.1 draft |
+| [`RELEASE.md`](./docs/RELEASE.md) | GitHub Actions release artifacts, version source, `install.sh`, and the systemd user service | current |
 
 Read `DESIGN.md` sections 3, 4, and 6 first for an overview, then begin implementation with M0 in `ROADMAP.md`. `PROTOCOL.md` is authoritative for protocol details.

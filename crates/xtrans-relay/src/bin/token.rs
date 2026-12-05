@@ -7,7 +7,7 @@ use xtrans_relay::Database;
 /// database. Run it against a stopped relay or a copy of the database; the
 /// running server reads the table on every request, so the token works at once.
 #[derive(Parser)]
-#[command(name = "xtrans-relay-token")]
+#[command(name = "xtrans-relay-token", version)]
 struct Args {
     /// Path to the relay database, normally `<data-dir>/relay.db`.
     #[arg(long)]

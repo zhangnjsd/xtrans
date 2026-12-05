@@ -1,0 +1,84 @@
+name: Release build
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Read the workspace version
+        id: version
+        run: |
+          version="$(python3 - <<'PY'
+          import tomllib
+
+          with open("Cargo.toml", "rb") as file:
+              print(tomllib.load(file)["workspace"]["package"]["version"])
+          PY
+          )"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends pkg-config libdbus-1-dev
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check the workspace
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p xtransd -p xtrans-relay --bins
+
+      - name: Package the release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          package="xtrans-${VERSION}-x86_64-unknown-linux-gnu"
+          stage="target/package/$package"
+          install -Dm755 target/release/xtransd "$stage/bin/xtransd"
+          install -Dm755 target/release/xtrans-relay "$stage/bin/xtrans-relay"
+          install -Dm755 target/release/xtrans-relay-token "$stage/bin/xtrans-relay-token"
+          install -Dm755 install.sh "$stage/install.sh"
+          install -Dm755 packaging/systemd/xtransd-session "$stage/packaging/systemd/xtransd-session"
+          install -Dm644 packaging/systemd/xtransd.service "$stage/packaging/systemd/xtransd.service"
+          install -Dm644 README.md "$stage/README.md"
+          mkdir -p "$stage/docs"
+          cp docs/*.md "$stage/docs/"
+          mkdir -p target/dist
+          tar -C target/package -czf "target/dist/$package.tar.gz" "$package"
+          (
+            cd target/dist
+            sha256sum "$package.tar.gz" > "$package.tar.gz.sha256"
+          )
+
+      - name: Upload the release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: xtrans-${{ steps.version.outputs.version }}-x86_64-unknown-linux-gnu
+          path: |
+            target/dist/*.tar.gz
+            target/dist/*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
