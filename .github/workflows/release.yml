@@ -136,7 +136,9 @@ jobs:
             sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           fi
           test -x "$sdkmanager"
+          set +o pipefail
           yes | "$sdkmanager" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          set -o pipefail
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Configure Android signing
