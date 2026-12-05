@@ -85,10 +85,14 @@ class AndroidPlatformGattServer(private val context: Context) : PlatformGattServ
 
     override fun start(infoCbor: ByteArray) {
         if (server != null) throw MobileException.Busy()
-        val manager = manager ?: return
-        val adapter = manager.adapter ?: return
-        if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE) || !adapter.isEnabled) return
-        val advertiser = adapter.bluetoothLeAdvertiser ?: return
+        val manager = manager ?: throw MobileException.InvalidInput("Bluetooth manager unavailable")
+        val adapter = manager.adapter ?: throw MobileException.InvalidInput("Bluetooth adapter unavailable")
+        if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE)) {
+            throw MobileException.InvalidInput("Bluetooth LE is not supported")
+        }
+        if (!adapter.isEnabled) throw MobileException.InvalidInput("Bluetooth is disabled")
+        val advertiser = adapter.bluetoothLeAdvertiser
+            ?: throw MobileException.InvalidInput("Bluetooth LE advertising is unavailable")
         info = infoCbor.copyOf()
         val gatt = runCatching { manager.openGattServer(context, callback) }.getOrNull() ?: return
         val service = BluetoothGattService(SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
@@ -103,9 +107,12 @@ class AndroidPlatformGattServer(private val context: Context) : PlatformGattServ
         server = gatt
         val settings = AdvertiseSettings.Builder().setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED).setConnectable(true).build()
         val data = AdvertiseData.Builder().addServiceUuid(ParcelUuid(SERVICE)).setIncludeDeviceName(false).build()
-        runCatching { advertiser.startAdvertising(settings, data, advertiseCallback) }.onFailure {
+        try {
+            advertiser.startAdvertising(settings, data, advertiseCallback)
+        } catch (error: Throwable) {
             gatt.close()
             server = null
+            throw MobileException.Io("could not start Bluetooth advertising: ${error.message ?: error::class.simpleName}")
         }
     }
 

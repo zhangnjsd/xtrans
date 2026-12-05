@@ -5,11 +5,14 @@ use crate::transport::{BleLink, Notification};
 use crate::{Error, Result};
 use async_trait::async_trait;
 use btleplug::api::{
-    Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
+    Central, CentralEvent, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use futures_util::StreamExt;
-use std::time::Duration;
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 use xtrans_proto::consts::{
@@ -54,20 +57,62 @@ impl BleCentral {
     }
 
     pub async fn scan(&self, duration: Duration) -> Result<Vec<DiscoveredDevice>> {
+        let before: HashSet<String> = self
+            .adapter
+            .peripherals()
+            .await?
+            .into_iter()
+            .map(|peripheral| peripheral.id().to_string())
+            .collect();
         self.adapter
             .start_scan(ScanFilter {
                 services: vec![service_uuid()],
             })
             .await?;
-        tokio::time::sleep(duration).await;
+        let mut events = self.adapter.events().await?;
+        let mut discovered = HashSet::new();
+        let deadline = Instant::now() + duration;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline.into()) => break,
+                event = events.next() => match event {
+                    Some(CentralEvent::DeviceDiscovered(id)) => {
+                        let id = id.to_string();
+                        if !before.contains(&id) {
+                            discovered.insert(id);
+                        }
+                    }
+                    Some(CentralEvent::DeviceUpdated(id)) => {
+                        discovered.insert(id.to_string());
+                    }
+                    Some(CentralEvent::ServicesAdvertisement { id, services })
+                        if services.contains(&service_uuid()) =>
+                    {
+                        discovered.insert(id.to_string());
+                    }
+                    Some(CentralEvent::ServiceDataAdvertisement { id, service_data })
+                        if service_data.contains_key(&service_uuid()) =>
+                    {
+                        discovered.insert(id.to_string());
+                    }
+                    None => break,
+                    _ => {}
+                }
+            }
+        }
         self.adapter.stop_scan().await?;
         let mut devices = Vec::new();
         for peripheral in self.adapter.peripherals().await? {
-            if let Some(properties) = peripheral.properties().await?
-                && properties.services.contains(&service_uuid())
+            let id = peripheral.id().to_string();
+            let Some(properties) = peripheral.properties().await? else {
+                continue;
+            };
+            if discovered.contains(&id)
+                || properties.services.contains(&service_uuid())
+                || properties.service_data.contains_key(&service_uuid())
             {
                 devices.push(DiscoveredDevice {
-                    id: peripheral.id().to_string(),
+                    id,
                     name: properties.local_name,
                     rssi: properties.rssi,
                 });

@@ -370,21 +370,6 @@ impl Lan {
         self.trust.get(&peer_id).ok().flatten()
     }
 
-    /// The trust store, shared with the BLE transport so a LAN pairing counts
-    /// over BLE too.
-    pub(crate) fn trust(&self) -> &Arc<SqliteTrustStore> {
-        &self.trust
-    }
-
-    /// The event stream shared with the BLE transport.
-    pub(crate) fn events(&self) -> mpsc::Sender<LanEvent> {
-        self.events.clone()
-    }
-
-    pub(crate) fn profile(&self) -> &HelloProfile {
-        &self.profile
-    }
-
     pub(crate) fn sender(&self, peer_id: &str) -> Option<mpsc::Sender<Frame>> {
         let id = hex16(peer_id)?;
         match self.peers.get(&id) {

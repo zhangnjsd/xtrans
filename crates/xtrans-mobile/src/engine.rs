@@ -9,7 +9,7 @@ use xtrans_engine::{
     CHUNK_SIZE, ChunkSource, Chunker, EngineError, Receiver, Sender,
     clipboard::{CLIP_APPLIED, CLIP_DUPLICATE, CLIP_REJECTED},
 };
-use xtrans_lan::TrustedPeer;
+use xtrans_lan::{HelloProfile, SqliteTrustStore, TrustedPeer};
 use xtrans_link_ble::Channel;
 use xtrans_proto::consts::{Caps, INLINE_CLIP_THRESHOLD, MAX_FRAME_BLE, PROTOCOL_VERSION};
 use xtrans_proto::frame::Frame;
@@ -453,7 +453,7 @@ impl EngineCore {
 
     fn start_adapters(&self) -> Result<(), MobileError> {
         let caps = default_caps().bits();
-        let mut txt = HashMap::from([
+        let txt = HashMap::from([
             ("v".into(), "1".into()),
             ("id".into(), self.hex_id()),
             ("name".into(), self.device_name.clone()),
@@ -461,74 +461,68 @@ impl EngineCore {
             ("caps".into(), caps.to_string()),
             ("port".into(), self.lan_port.to_string()),
         ]);
-        // The UniFFI map owns its values, so no Android-specific discovery code leaks here.
         let info = gatt_info(self.identity.device_id(), self.device_name.clone(), caps)?;
-        let mut gatt_attempted = false;
-        let mut nsd_attempted = false;
-        let mut p2p_attempted = false;
-        let result = (|| {
-            gatt_attempted = true;
-            self.gatt.start(info)?;
-            nsd_attempted = true;
-            self.nsd
-                .advertise(self.lan_port, std::mem::take(&mut txt))?;
-            self.nsd.browse();
-            p2p_attempted = true;
-            self.p2p.start()?;
-            self.start_lan()
-        })();
-        if let Err(error) = result {
+        let mut errors = Vec::new();
+        let mut ble_started = false;
+
+        if let Err(error) = self.start_ble() {
+            errors.push(error);
+        } else if let Err(error) = self.gatt.start(info) {
+            errors.push(error);
+        } else {
+            ble_started = true;
+        }
+
+        // NSD and Wi-Fi Direct depend on Wi-Fi state. Neither may take BLE down
+        // when the phone is intentionally off the LAN.
+        if let Err(error) = self.nsd.advertise(self.lan_port, txt) {
+            errors.push(error);
+        }
+        self.nsd.browse();
+        let _ = self.p2p.start();
+        if let Err(error) = self.start_lan() {
+            errors.push(error);
+        }
+
+        if !ble_started && self.lan.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
             self.close_transports();
-            if p2p_attempted {
-                self.p2p.stop();
-            }
-            if nsd_attempted {
-                self.nsd.stop();
-            }
-            if gatt_attempted {
-                self.gatt.stop();
-            }
-            return Err(error);
+            self.p2p.stop();
+            self.nsd.stop();
+            self.gatt.stop();
+            return Err(errors.remove(0));
         }
         Ok(())
     }
 
-    fn start_lan(&self) -> Result<(), MobileError> {
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<crate::lan::LanEvent>(64);
-        // The QUIC endpoint must be created inside the runtime context so the
-        // quinn driver can find the tokio handle.
-        let lan = {
-            let _guard = self.runtime.enter();
-            crate::lan::Lan::new(
-                self.identity.clone(),
-                self.device_name.clone(),
-                Platform::Android,
-                &self.data_dir.join("trust.db"),
-                event_tx,
-            )?
+    fn start_ble(&self) -> Result<(), MobileError> {
+        let trust = Arc::new(
+            SqliteTrustStore::open(self.data_dir.join("trust.db")).map_err(|error| {
+                MobileError::Storage {
+                    detail: error.to_string(),
+                }
+            })?,
+        );
+        let profile = HelloProfile {
+            name: self.device_name.clone(),
+            platform: Platform::Android,
+            caps: default_caps(),
         };
-        let ble = {
-            let _guard = self.runtime.enter();
-            crate::ble::Ble::new(
-                self.identity.clone(),
-                lan.profile().clone(),
-                lan.trust().clone(),
-                lan.events().clone(),
-                self.runtime.handle().clone(),
-            )
-        };
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel::<crate::lan::LanEvent>(64);
+        let ble = crate::ble::Ble::new(
+            self.identity.clone(),
+            profile,
+            trust,
+            event_tx,
+            self.runtime.handle().clone(),
+        );
         *self.ble.lock().unwrap_or_else(|p| p.into_inner()) = Some(ble);
-        let lan = Arc::new(tokio::sync::Mutex::new(lan));
-        *self.lan.lock().unwrap_or_else(|p| p.into_inner()) = Some(lan.clone());
-        // Peers that discover this phone first connect to it; the accept loop
-        // hands those connections to the same session table.
-        let accept = crate::lan::Lan::accept_loop(Arc::downgrade(&lan));
-        self.runtime.spawn(accept);
+        self.spawn_event_pump(event_rx);
+        Ok(())
+    }
 
-        // Session events and inbound frames are handled on the runtime. The
-        // engine core is shared with the task through its weak self reference.
+    fn spawn_event_pump(&self, mut event_rx: tokio::sync::mpsc::Receiver<crate::lan::LanEvent>) {
         let Some(engine) = self.self_weak.upgrade() else {
-            return Err(MobileError::NotRunning);
+            return;
         };
         self.runtime.spawn(async move {
             while let Some(event) = event_rx.recv().await {
@@ -544,11 +538,35 @@ impl EngineCore {
                         }
                     }
                     crate::lan::LanEvent::Failure(detail) => {
-                        engine.emit(MobileEvent::Error { detail })
+                        engine.emit(MobileEvent::Error { detail });
                     }
                 }
             }
         });
+    }
+
+    fn start_lan(&self) -> Result<(), MobileError> {
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel::<crate::lan::LanEvent>(64);
+        // The QUIC endpoint must be created inside the runtime context so the
+        // quinn driver can find the tokio handle.
+        let lan = {
+            let _guard = self.runtime.enter();
+            crate::lan::Lan::new(
+                self.identity.clone(),
+                self.device_name.clone(),
+                Platform::Android,
+                &self.data_dir.join("trust.db"),
+                event_tx,
+            )?
+        };
+        let lan = Arc::new(tokio::sync::Mutex::new(lan));
+        *self.lan.lock().unwrap_or_else(|p| p.into_inner()) = Some(lan.clone());
+        // Peers that discover this phone first connect to it; the accept loop
+        // hands those connections to the same session table.
+        let accept = crate::lan::Lan::accept_loop(Arc::downgrade(&lan));
+        self.runtime.spawn(accept);
+
+        self.spawn_event_pump(event_rx);
         // NSD may have resolved peers while the engine was stopped.
         let remembered: Vec<(String, std::net::SocketAddr)> = self
             .state()
@@ -2281,17 +2299,22 @@ mod tests {
     }
 
     #[test]
-    fn startup_failure_rolls_back_attempted_adapters() {
+    fn nsd_failure_does_not_stop_ble() {
         let harness = Harness::new();
         harness.nsd.fail_advertise.store(true, Ordering::SeqCst);
 
-        assert!(harness.core.start().is_err());
+        assert!(harness.core.start().is_ok());
         assert_eq!(harness.gatt.started.load(Ordering::SeqCst), 1);
-        assert_eq!(harness.gatt.stopped.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.gatt.stopped.load(Ordering::SeqCst), 0);
         assert_eq!(harness.nsd.advertised.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.nsd.stopped.load(Ordering::SeqCst), 0);
+        assert_eq!(harness.p2p.started.load(Ordering::SeqCst), 1);
+        assert!(harness.core.state().running);
+        assert!(harness.core.ble.lock().unwrap().is_some());
+
+        harness.core.stop().expect("stop");
+        assert_eq!(harness.gatt.stopped.load(Ordering::SeqCst), 1);
         assert_eq!(harness.nsd.stopped.load(Ordering::SeqCst), 1);
-        assert_eq!(harness.p2p.started.load(Ordering::SeqCst), 0);
-        assert!(!harness.core.state().running);
     }
 
     #[test]
