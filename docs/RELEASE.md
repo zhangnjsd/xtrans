@@ -19,8 +19,9 @@ The workflow in `.github/workflows/release.yml` runs on pushes to `master` or `m
 2. Build `xtransd`, `xtrans-relay`, and `xtrans-relay-token` in release mode.
 3. Package the binaries with `install.sh`, the systemd unit files, documentation, and the license.
 4. Upload `xtrans-<version>-x86_64-unknown-linux-gnu.tar.gz` and its `.sha256` file as workflow artifacts.
+5. On `v*` tag pushes, validate that the tag matches the workspace version and publish both files to a GitHub Release.
 
-The workflow does not create a GitHub Release and does not publish the archive to a repository. Artifacts remain attached to the workflow run for 14 days.
+Artifacts remain attached to the workflow run for 14 days. Tag releases are public and can be installed directly with the curl command below.
 
 ## Install directly from GitHub
 
@@ -30,7 +31,7 @@ Run the repository installer without cloning first:
 curl -fsSL https://raw.githubusercontent.com/zhangnjsd/xtrans/master/install.sh | bash
 ```
 
-The script downloads the `master` source archive, builds the release binaries, and installs the user service. This mode requires Rust, `pkg-config`, and the dbus development files. Set `XTRANS_REF` to a tag or commit to select another revision. Set `XTRANS_ARCHIVE_URL` to a prebuilt `.tar.gz` URL to skip the source build; the archive must contain `bin/xtransd`, `packaging/systemd/xtransd.service`, and `packaging/systemd/xtransd-session` under one top-level directory.
+On x86_64, the script downloads the latest GitHub Release archive and installs it. If no release asset is available, it downloads the selected ref, builds the release binaries, and installs the user service. Source builds require Rust, `pkg-config`, and the dbus development files. Set `XTRANS_SOURCE=1` to force a source build, `XTRANS_REF` to select a tag or commit, or `XTRANS_ARCHIVE_URL` to use a specific prebuilt `.tar.gz`; the archive must contain `bin/xtransd`, `packaging/systemd/xtransd.service`, and `packaging/systemd/xtransd-session` under one top-level directory.
 
 ## Install from an artifact
 

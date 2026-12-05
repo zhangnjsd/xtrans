@@ -43,7 +43,7 @@ Install directly from the GitHub repository:
 curl -fsSL https://raw.githubusercontent.com/zhangnjsd/xtrans/master/install.sh | bash
 ```
 
-The remote installer downloads the selected ref, builds the release binaries, and installs the user service. It requires Rust, `pkg-config`, and the dbus development files. Set `XTRANS_REF` to use a tag or commit, or `XTRANS_ARCHIVE_URL` to install a prebuilt archive instead of building from source.
+On x86_64, the remote installer prefers the latest GitHub Release archive and falls back to building the selected ref when no release asset is available. Source builds require Rust, `pkg-config`, and the dbus development files. Set `XTRANS_SOURCE=1` to force a source build, `XTRANS_REF` to select a tag or commit, or `XTRANS_ARCHIVE_URL` to use a specific prebuilt archive.
 
 From a source checkout or extracted package, run `./install.sh` after `just release`. The installer places `xtransd` under `~/.local/bin`, installs a systemd user unit, and starts `xtransd.service`. The service runs without `--headless`, so the desktop tray remains available.
 
@@ -54,7 +54,7 @@ journalctl --user -u xtransd.service -f
 
 For a relay that requires authentication, set `XTRANS_RELAY_TOKEN` in the daemon environment. The installer imports it into the user service. Tokens are read from the environment and are never written to the configuration file.
 
-See [`RELEASE.md`](./docs/RELEASE.md) for artifact installation, service commands, and the GitHub Actions workflow.
+See [`RELEASE.md`](./docs/RELEASE.md) for GitHub Release and artifact installation, service commands, and the GitHub Actions workflow.
 
 ## Documents
 

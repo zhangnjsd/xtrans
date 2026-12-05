@@ -45,15 +45,36 @@ fi
 binary_source="${XTRANS_BINARY:-}"
 
 if [[ -z "$script_dir" || ! -f "$script_dir/packaging/systemd/xtransd.service" ]]; then
+    script_dir=""
     command -v curl >/dev/null 2>&1 || fail "curl is required for remote installation."
     command -v tar >/dev/null 2>&1 || fail "tar is required for remote installation."
     download_root="$(mktemp -d)"
+    archive_url="${XTRANS_ARCHIVE_URL:-}"
 
-    if [[ -n "${XTRANS_ARCHIVE_URL:-}" ]]; then
+    if [[ -z "$archive_url" && "${XTRANS_SOURCE:-0}" != 1 && "$repo_url" == https://github.com/* ]]; then
+        case "$(uname -m)" in
+            x86_64|amd64)
+                latest_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo_url/releases/latest" 2>/dev/null || true)"
+                if [[ "$latest_url" =~ /releases/tag/([^/]+)$ ]]; then
+                    tag="${BASH_REMATCH[1]}"
+                    archive_url="$repo_url/releases/download/$tag/xtrans-${tag#v}-x86_64-unknown-linux-gnu.tar.gz"
+                fi
+                ;;
+        esac
+    fi
+
+    if [[ -n "$archive_url" ]]; then
         mkdir -p "$download_root/package"
-        curl -fsSL "$XTRANS_ARCHIVE_URL" | tar -xz -C "$download_root/package" --strip-components=1
-        script_dir="$download_root/package"
-    else
+        if curl -fsSL "$archive_url" -o "$download_root/release.tar.gz" &&
+            tar -xzf "$download_root/release.tar.gz" -C "$download_root/package" --strip-components=1; then
+            script_dir="$download_root/package"
+        else
+            rm -rf "$download_root/package" "$download_root/release.tar.gz"
+            [[ -z "${XTRANS_ARCHIVE_URL:-}" ]] || fail "Could not download or extract $archive_url"
+        fi
+    fi
+
+    if [[ -z "$script_dir" ]]; then
         command -v cargo >/dev/null 2>&1 || fail "cargo is required to build from source. Install Rust or set XTRANS_ARCHIVE_URL."
         command -v pkg-config >/dev/null 2>&1 || fail "pkg-config is required to build from source."
         pkg-config --exists dbus-1 || fail "The dbus development files are required. Install dbus-devel or libdbus-1-dev."
