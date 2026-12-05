@@ -123,6 +123,11 @@ jobs:
           gradle-version: "9.5.0"
           validate-wrappers: false
 
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends pkg-config libdbus-1-dev
+
       - name: Install Rust Android targets and cargo-ndk
         run: |
           rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
