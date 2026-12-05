@@ -102,9 +102,94 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  android:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "9.5.0"
+          validate-wrappers: false
+
+      - name: Install Rust Android targets and cargo-ndk
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          cargo install cargo-ndk --locked --version 4.1.2
+
+      - name: Install the Android NDK
+        run: |
+          test -n "${ANDROID_HOME:-}"
+          sdkmanager="$(command -v sdkmanager || true)"
+          if [[ -z "$sdkmanager" ]]; then
+            sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          test -x "$sdkmanager"
+          yes | "$sdkmanager" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Configure Android signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          test -n "$ANDROID_KEYSTORE_BASE64"
+          test -n "$ANDROID_KEYSTORE_PASSWORD"
+          test -n "$ANDROID_KEY_ALIAS"
+          test -n "$ANDROID_KEY_PASSWORD"
+          keystore="$RUNNER_TEMP/xtrans-release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          chmod 600 "$keystore"
+          {
+            echo "XTRANS_KEYSTORE=$keystore"
+            echo "XTRANS_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+            echo "XTRANS_KEY_ALIAS=$ANDROID_KEY_ALIAS"
+            echo "XTRANS_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+      - name: Build Android bindings
+        run: bash android-native/build-bindings.sh release
+
+      - name: Build the signed APK
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gradle -p android-native --no-daemon assembleRelease
+          apk="android-native/app/build/outputs/apk/release/app-release.apk"
+          test -s "$apk"
+          mkdir -p target/dist
+          cp "$apk" "target/dist/xtrans-${VERSION}-android.apk"
+          (
+            cd target/dist
+            sha256sum "xtrans-${VERSION}-android.apk" > "xtrans-${VERSION}-android.apk.sha256"
+          )
+
+      - name: Upload the Android APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: xtrans-${{ needs.build.outputs.version }}-android
+          path: |
+            target/dist/*.apk
+            target/dist/*.apk.sha256
+          if-no-files-found: error
+          retention-days: 14
+
   release:
     if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
-    needs: build
+    needs: [build, android]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -112,11 +197,14 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
     steps:
-      - name: Download the release archive
+      - name: Download release artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT: xtrans-${{ needs.build.outputs.version }}-x86_64-unknown-linux-gnu
-        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir target/dist
+          LINUX_ARTIFACT: xtrans-${{ needs.build.outputs.version }}-x86_64-unknown-linux-gnu
+          ANDROID_ARTIFACT: xtrans-${{ needs.build.outputs.version }}-android
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$LINUX_ARTIFACT" --dir target/dist
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ANDROID_ARTIFACT" --dir target/dist
 
       - name: Publish the GitHub Release
         env:
@@ -124,9 +212,9 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" target/dist/*.tar.gz target/dist/*.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$RELEASE_TAG" target/dist/*.tar.gz target/dist/*.tar.gz.sha256 target/dist/*.apk target/dist/*.apk.sha256 --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$RELEASE_TAG" target/dist/*.tar.gz target/dist/*.tar.gz.sha256 \
+            gh release create "$RELEASE_TAG" target/dist/*.tar.gz target/dist/*.tar.gz.sha256 target/dist/*.apk target/dist/*.apk.sha256 \
               --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
               --title "xtrans $VERSION" \

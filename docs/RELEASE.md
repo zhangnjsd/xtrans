@@ -13,15 +13,39 @@ Every Cargo package and the Android `versionName` inherit this value. The workfl
 
 ## GitHub Actions
 
-The workflow in `.github/workflows/release.yml` runs on pushes to `master` or `main`, on `v*` tags, on pull requests, and through manual dispatch. Each run performs these steps:
+The workflow in `.github/workflows/release.yml` runs on pushes to `master` or `main`, on all tags, on pull requests, and through manual dispatch. Each run performs these steps:
 
 1. Check formatting, clippy warnings, and the workspace tests.
 2. Build `xtransd`, `xtrans-relay`, and `xtrans-relay-token` in release mode.
 3. Package the binaries with `install.sh`, the systemd unit files, documentation, and the license.
-4. Upload `xtrans-<version>-x86_64-unknown-linux-gnu.tar.gz` and its `.sha256` file as workflow artifacts.
-5. On `v*` tag pushes, validate that the tag matches the workspace version and publish both files to a GitHub Release.
+4. Build and sign the Android APK for `arm64-v8a`, `armeabi-v7a`, and `x86_64`.
+5. Upload `xtrans-<version>-x86_64-unknown-linux-gnu.tar.gz`, `xtrans-<version>-android.apk`, and their `.sha256` files as workflow artifacts.
+6. On tag pushes or manual release dispatch, validate that the tag matches the workspace version and publish the files to a GitHub Release.
 
 Artifacts remain attached to the workflow run for 14 days. Tag releases are public and can be installed directly with the curl command below.
+
+## Android signing
+
+The Android job reads four repository secrets:
+
+| Secret | Purpose |
+|--------|---------|
+| `ANDROID_KEYSTORE_BASE64` | Base64-encoded release keystore |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
+| `ANDROID_KEY_ALIAS` | Signing key alias |
+| `ANDROID_KEY_PASSWORD` | Signing key password |
+
+The workflow decodes the keystore into the runner's temporary directory and signs the APK through Gradle. It never writes the keystore or passwords to the repository or release assets. Keep a local backup of the keystore and its credentials; losing them prevents future APK updates from installing over existing releases.
+
+## Android release asset
+
+Download `xtrans-<version>-android.apk` from the GitHub Release and install it on the phone:
+
+```sh
+adb install -r xtrans-<version>-android.apk
+```
+
+The APK is signed with the repository release key and contains all three supported Android ABIs.
 
 ## Install directly from GitHub
 

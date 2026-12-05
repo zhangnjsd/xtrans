@@ -54,7 +54,9 @@ journalctl --user -u xtransd.service -f
 
 For a relay that requires authentication, set `XTRANS_RELAY_TOKEN` in the daemon environment. The installer imports it into the user service. Tokens are read from the environment and are never written to the configuration file.
 
-See [`RELEASE.md`](./docs/RELEASE.md) for GitHub Release and artifact installation, service commands, and the GitHub Actions workflow.
+Each GitHub Release also includes a signed Android APK for `arm64-v8a`, `armeabi-v7a`, and `x86_64`. Install it with `adb install -r xtrans-<version>-android.apk`.
+
+See [`RELEASE.md`](./docs/RELEASE.md) for GitHub Release and artifact installation, service commands, Android signing, and the GitHub Actions workflow.
 
 ## Documents
 
