@@ -37,7 +37,15 @@ Release signing reads four environment variables; without `XTRANS_KEYSTORE` the 
 
 ## Install the desktop daemon
 
-After `just release`, run `./install.sh`. The installer places `xtransd` under `~/.local/bin`, installs a systemd user unit, and starts `xtransd.service`. The service runs without `--headless`, so the desktop tray remains available.
+Install directly from the GitHub repository:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/zhangnjsd/xtrans/master/install.sh | bash
+```
+
+The remote installer downloads the selected ref, builds the release binaries, and installs the user service. It requires Rust, `pkg-config`, and the dbus development files. Set `XTRANS_REF` to use a tag or commit, or `XTRANS_ARCHIVE_URL` to install a prebuilt archive instead of building from source.
+
+From a source checkout or extracted package, run `./install.sh` after `just release`. The installer places `xtransd` under `~/.local/bin`, installs a systemd user unit, and starts `xtransd.service`. The service runs without `--headless`, so the desktop tray remains available.
 
 ```sh
 systemctl --user status xtransd.service

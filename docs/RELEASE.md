@@ -22,6 +22,16 @@ The workflow in `.github/workflows/release.yml` runs on pushes to `master` or `m
 
 The workflow does not create a GitHub Release and does not publish the archive to a repository. Artifacts remain attached to the workflow run for 14 days.
 
+## Install directly from GitHub
+
+Run the repository installer without cloning first:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/zhangnjsd/xtrans/master/install.sh | bash
+```
+
+The script downloads the `master` source archive, builds the release binaries, and installs the user service. This mode requires Rust, `pkg-config`, and the dbus development files. Set `XTRANS_REF` to a tag or commit to select another revision. Set `XTRANS_ARCHIVE_URL` to a prebuilt `.tar.gz` URL to skip the source build; the archive must contain `bin/xtransd`, `packaging/systemd/xtransd.service`, and `packaging/systemd/xtransd-session` under one top-level directory.
+
 ## Install from an artifact
 
 Download the archive and its checksum from the workflow run, verify it, then run the installer:

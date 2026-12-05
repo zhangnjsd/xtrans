@@ -6,6 +6,18 @@ fail() {
     exit 1
 }
 
+repo_url="${XTRANS_REPO_URL:-https://github.com/zhangnjsd/xtrans}"
+repo_url="${repo_url%.git}"
+repo_url="${repo_url%/}"
+repo_ref="${XTRANS_REF:-master}"
+download_root=""
+cleanup_download() {
+    if [[ -n "$download_root" ]]; then
+        rm -rf "$download_root"
+    fi
+}
+trap cleanup_download EXIT
+
 if [[ $EUID -eq 0 ]]; then
     fail "Run this script as your desktop user, not with sudo."
 fi
@@ -26,8 +38,35 @@ libexec_dir="$home/.local/libexec"
 unit_dir="$(systemctl --user show -p UnitPath --value | tr ' ' '\n' | awk '/\/systemd\/user$/ { print; exit }')"
 [[ -n "$unit_dir" ]] || fail "Could not find the systemd user unit directory."
 
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+script_dir=""
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+    script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+fi
 binary_source="${XTRANS_BINARY:-}"
+
+if [[ -z "$script_dir" || ! -f "$script_dir/packaging/systemd/xtransd.service" ]]; then
+    command -v curl >/dev/null 2>&1 || fail "curl is required for remote installation."
+    command -v tar >/dev/null 2>&1 || fail "tar is required for remote installation."
+    download_root="$(mktemp -d)"
+
+    if [[ -n "${XTRANS_ARCHIVE_URL:-}" ]]; then
+        mkdir -p "$download_root/package"
+        curl -fsSL "$XTRANS_ARCHIVE_URL" | tar -xz -C "$download_root/package" --strip-components=1
+        script_dir="$download_root/package"
+    else
+        command -v cargo >/dev/null 2>&1 || fail "cargo is required to build from source. Install Rust or set XTRANS_ARCHIVE_URL."
+        if command -v pkg-config >/dev/null 2>&1 && ! pkg-config --exists dbus-1; then
+            fail "The dbus development files are required. Install dbus-devel or libdbus-1-dev."
+        fi
+        mkdir -p "$download_root/source"
+        curl -fsSL "$repo_url/archive/$repo_ref.tar.gz" | tar -xz -C "$download_root/source" --strip-components=1
+        script_dir="$download_root/source"
+        if [[ -z "$binary_source" ]]; then
+            (cd "$script_dir" && cargo build --release --locked -p xtransd -p xtrans-relay --bins)
+        fi
+    fi
+fi
+
 if [[ -z "$binary_source" ]]; then
     for candidate in "$script_dir/bin/xtransd" "$script_dir/target/release/xtransd"; do
         if [[ -x "$candidate" ]]; then
@@ -71,6 +110,7 @@ cleanup() {
         fi
     fi
     rm -rf "$stage" "$backup"
+    cleanup_download
 }
 trap cleanup EXIT
 
@@ -177,6 +217,7 @@ fi
 
 trap - EXIT
 rm -rf "$stage" "$backup"
+cleanup_download
 
 printf 'Installed %s\n' "$bin_dir/xtransd"
 printf 'Service unit: %s\n' "$unit_dir/xtransd.service"
